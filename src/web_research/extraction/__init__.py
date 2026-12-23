@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from collections import Counter
 
 from ..models import Block, Extraction, Goal, Observation, Profile
 from .document import Document
@@ -19,6 +20,11 @@ _DENIED = re.compile(
 )
 _SENTENCE = re.compile(r".+?(?:[。！？!?\n；;]|\.(?=\s)|$)")
 _VERSION = re.compile(r"(?<![0-9.])\d+(?:\.\d+)+(?![\d.])")
+_DATE = re.compile(
+    r"\b\d{4}[-年/.]\s*(?:[（(][^）)\n]{1,16}[）)])?\d{1,2}[-月/.]\d{1,2}"
+    r"|\b\d{1,2}(?:st|nd|rd|th)?\.?\s+[^\W\d_]{3,12},?\s+\d{4}\b"
+    r"|\b[^\W\d_]{3,12}\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\b"
+)
 
 
 def _key(text):
@@ -42,18 +48,46 @@ def _terms(text):
 
 def _passages(blocks, query):
     phrase = _key(query)
-    terms = set(_terms(phrase))
-    ranked = []
+    counts = Counter(_terms(phrase))
+    terms = set(counts)
+    focus = {t for t, n in counts.items() if n > 1 and len(t) > 2}
+    wants_date = bool(terms & {"when", "date", "dates", "日期", "何时", "いつ", "発売"})
+    # Match a base label against a past participle in the question, e.g. remastered.
+    terms.update(t[:-2] for t in tuple(terms) if len(t) >= 7 and t.endswith("ed"))
+    initials = {t.casefold() for t in re.findall(r"\b[A-Z]{2,8}\b", query)}
+    candidates = []
+    frequency = Counter()
     for block in blocks:
         body = _key(block.text)
         title = _key(" ".join(block.headings + block.headers))
-        words = set(_terms(body))
+        hits = terms.intersection(_terms(body))
+        context = terms.intersection(_terms(title))
+        # Only a definition label can supply an inferred abbreviation for ranking.
+        # Neither the stored text nor the set of confirmed fields is expanded.
+        definition = block.locator.startswith("dt ")
+        if initials and definition:
+            words = re.findall(r"[a-z]+", body.split(" -- ", 1)[0])
+            short = "".join(w[0] for w in words)
+            if short in initials:
+                hits.add(short)
         direct = bool(phrase and phrase in body)
-        title_hit = bool(terms.intersection(_terms(title)))
-        coverage = len(words & terms)
-        if phrase and not (direct or title_hit or coverage):
+        if phrase and not (direct or context or hits):
             continue
-        ranked.append(((direct, title_hit, coverage), body, block))
+        frequency.update(hits)
+        candidates.append((direct, definition, hits, context, body, block))
+
+    ranked = []
+    for direct, definition, hits, context, body, block in candidates:
+        # Repeated page furniture should not outrank a distinctive line. Count
+        # a heading once and prefer terms that also occur in the passage.
+        score = len(hits | context) + sum(1 / frequency[t] for t in sorted(hits))
+        if hits & focus:
+            score += 2
+        if wants_date and hits and _DATE.search(body):
+            score += 3
+        if definition and hits:
+            score += 1
+        ranked.append(((direct, score, len(hits), bool(context)), body, block))
 
     seen = set()
     for _, body, block in sorted(ranked, key=lambda item: item[0], reverse=True):
@@ -152,6 +186,7 @@ def extract(
 
     dynamic = (
         doc.busy
+        or doc.renders_data
         or any(_LOADING.fullmatch(s) for s in doc.headings.values())
         or any(_LOADING.fullmatch(s) for b in visible for s in (b.text, *b.cells))
     )

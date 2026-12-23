@@ -76,6 +76,13 @@ _HIDDEN = re.compile(
 )
 _MAX_TEXT = 16384
 _MAX_WIDTH = 128
+_DATA_SOURCE = re.compile(
+    r"\b(?:fetch|for|XMLHttpRequest)\s*\(|\.(?:forEach|map|each|getJSON)\s*\("
+)
+_DOM_WRITE = re.compile(
+    r"\.(?:append|appendChild|replaceChildren|insertAdjacentHTML|html)\s*\("
+    r"|\bdocument\.write(?:ln)?\s*\(|\.(?:innerHTML|textContent|innerText)\s*=(?!=)"
+)
 
 
 class _Limit(Exception):
@@ -183,6 +190,8 @@ class Document(HTMLParser):
         self.table_index = 0
         self.password = False
         self.busy = False
+        self.renders_data = False
+        self.inline_script = False
         self.json_parts = None
         self.json_index = 0
         self._retained = 0
@@ -277,11 +286,17 @@ class Document(HTMLParser):
                     self.password = True
                 if attrs.get("aria-busy") == "true":
                     self.busy = True
-                if (
-                    tag == "script"
-                    and attrs.get("type", "").split(";")[0].strip().lower() == "application/ld+json"
-                ):
-                    self.json_parts = []
+                if tag == "script":
+                    media = attrs.get("type", "").split(";")[0].strip().lower()
+                    if media == "application/ld+json":
+                        self.json_parts = []
+                    elif "src" not in attrs and media in {
+                        "",
+                        "module",
+                        "text/javascript",
+                        "application/javascript",
+                    }:
+                        self.inline_script = True
             if tag == "table" and not skip:
                 if self.table:
                     raise _Limit("nested_table")
@@ -302,6 +317,8 @@ class Document(HTMLParser):
             return
         while len(self.stack) > index:
             name, hidden, skip = self.stack[-1]
+            if name == "script":
+                self.inline_script = False
             if name == "script" and self.json_parts is not None:
                 self._jsonld("".join(self.json_parts))
                 self.json_parts = None
@@ -325,6 +342,10 @@ class Document(HTMLParser):
     def handle_data(self, data):
         if self.json_parts is not None:
             self.json_parts.append(data)
+        elif self.inline_script:
+            # A hint for incomplete results only. Never execute or retain script text.
+            if _DATA_SOURCE.search(data) and _DOM_WRITE.search(data):
+                self.renders_data = True
         elif self.skipping:
             return
         elif self.table and self.table.cell:
