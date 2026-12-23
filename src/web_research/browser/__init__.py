@@ -1,6 +1,5 @@
 """Explicit P2 experiments. No public URL, supplied HTML, or user script input."""
 
-import json
 import os
 import subprocess
 import sys
@@ -13,6 +12,7 @@ from ..extraction import extract
 from ..localio import reserve
 from ..models import Goal, Page, Profile, ResearchError
 from ..service import Service
+from .protocol import decode
 from .samples import SAMPLES
 
 CHANNELS = ("chrome", "msedge", "chromium")
@@ -56,9 +56,13 @@ def _render(sample, channel, seconds):
         # disposable Playwright data directory from its default profile.
         "USERPROFILE",
         "LANG",
-        "PATH",
     }
     env = {k: v for k, v in os.environ.items() if k.upper() in keys}
+    if os.name == "nt":
+        root = Path(os.environ["SYSTEMROOT"])
+        env["PATH"] = os.pathsep.join(map(str, (root / "System32", root)))
+    else:
+        env["PATH"] = os.defpath
     if channel == "chromium" and os.name != "nt":
         cache = Path.home() / ("Library/Caches" if sys.platform == "darwin" else ".cache")
         env["PLAYWRIGHT_BROWSERS_PATH"] = str(cache / "ms-playwright")
@@ -76,27 +80,7 @@ def _render(sample, channel, seconds):
                 check=True,
                 timeout=seconds,
             )
-            info = json.loads(run.stdout)
-            if not isinstance(info, dict) or info.get("reason") not in {
-                "rendered",
-                "browser_error",
-                "browser_disabled",
-                "browser_timeout",
-                "browser_blocked",
-            }:
-                raise ValueError
-            if info["reason"] == "rendered":
-                expected = [sample.url] + ([sample.resource] if sample.data else [])
-                if (
-                    info["served"] != expected
-                    or info["navigations"] != 1
-                    or info["blocked"]
-                    or info["actions"] != int(sample.expand)
-                    or not isinstance(info["html"], str)
-                    or len(info["html"].encode("utf8")) > 65536
-                ):
-                    raise ValueError
-            return info
+            return decode(run.stdout, sample)
     except subprocess.TimeoutExpired as exc:
         # A killed worker cannot confirm whether the navigation went out.
         return {
@@ -109,7 +93,7 @@ def _render(sample, channel, seconds):
             "reason": "browser_disabled",
             "cleanup_failed": "browser_cleanup_failed" in getattr(exc, "__notes__", ()),
         }
-    except (subprocess.SubprocessError, ValueError, KeyError, TypeError):
+    except (subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError):
         return {"reason": "browser_disabled"}
 
 

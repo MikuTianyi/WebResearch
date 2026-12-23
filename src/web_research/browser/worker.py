@@ -1,6 +1,5 @@
 """One disposable, offline Playwright session. Accept only a built-in sample ID."""
 
-import html
 import json
 import sys
 from pathlib import Path
@@ -27,18 +26,6 @@ table => {
     Array.from(row.cells).map(td => shown(td) ? td.innerText : ''));
 }
 """
-
-
-def markup(rows):
-    if not rows or any(len(row) > 8 or any(len(v) > 512 for v in row) for row in rows):
-        raise ValueError
-    result = ["<table>"]
-    for i, row in enumerate(rows):
-        cell = "td" if i else "th"
-        result.append("<tr>")
-        result.extend(f"<{cell}>{html.escape(text)}</{cell}>" for text in row)
-        result.append("</tr>")
-    return "".join(result) + "</table>"
 
 
 def visit(context, sample, record):
@@ -97,7 +84,7 @@ def visit(context, sample, record):
     if page.url != sample.url or len(page.frames) != 1 or allowed:
         reject()
         return
-    record["html"] = markup(grid.evaluate(_CELLS))
+    record["rows"] = grid.evaluate(_CELLS)
     record["reason"] = "rendered"
 
 
@@ -144,7 +131,7 @@ def run(name, channel):
     if record["blocked"]:
         record["reason"] = "browser_blocked"
     if record["reason"] != "rendered":
-        record.pop("html", None)
+        record.pop("rows", None)
     return record
 
 
@@ -157,4 +144,7 @@ if __name__ == "__main__":
         except OSError:
             print(json.dumps({"reason": "browser_disabled", "navigations": 0}))
             raise SystemExit(0)
-    print(json.dumps(run(*sys.argv[1:]), ensure_ascii=True))
+    payload = json.dumps(run(*sys.argv[1:]), ensure_ascii=False).encode("utf8")
+    if len(payload) > 64 * 1024:
+        raise SystemExit(1)
+    sys.stdout.buffer.write(payload)

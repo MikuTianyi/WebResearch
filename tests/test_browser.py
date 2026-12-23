@@ -79,7 +79,9 @@ def test_dom_provenance_and_recall(monkeypatch, tmp_path):
             navigations=1,
             actions=0,
             blocked=False,
-            html=SAMPLES["static"].html,
+            rows=[["发行", "盘轨", "编曲"], ["R7", "1-02", "示例乙"]],
+            bytes=len(sample.html.encode()) + len(sample.data.encode()),
+            version="123.4.5.6",
         )
         return subprocess.CompletedProcess(argv, 0, json.dumps(info).encode())
 
