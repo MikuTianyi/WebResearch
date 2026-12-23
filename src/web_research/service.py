@@ -202,6 +202,7 @@ class Service:
                     parsed.blocks,
                     parsed.omitted,
                     sha256(raw).hexdigest(),
+                    extractor_version=page.extractor_version,
                 )
                 task.snapshots[snap.id] = snap
                 if "sensitive_content" not in parsed.omitted:

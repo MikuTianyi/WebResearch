@@ -21,7 +21,7 @@ class Ledger:
         self.start = self.clock.monotonic()
 
     def usage(self):
-        return dict(
+        usage = dict(
             search_calls=self.counts.get("search", 0),
             fetch_attempts=self.counts.get("https", 0),
             policy_calls=self.counts.get("robots", 0),
@@ -32,6 +32,22 @@ class Ledger:
             model_calls=0,
             cost=None,
         )
+        for event in self.events:
+            if event["route"] == "fixture_browser":
+                usage["browser_navigations"] = event.get("navigations")
+                usage["browser"] = {
+                    key: event.get(key)
+                    for key in (
+                        "reason",
+                        "channel",
+                        "version",
+                        "actions",
+                        "served",
+                        "elapsed_ms",
+                        "cleanup_failed",
+                    )
+                }
+        return usage
 
 
 class Context:
@@ -81,6 +97,13 @@ class Context:
 
     def note(self, reason):
         self._event("decision", reason)
+
+    def start_fixture_browser(self):
+        """Offline fixture workers have a single-use budget and no network dispatch."""
+        self.check()
+        if any(event["route"] == "fixture_browser" for event in self.ledger.events):
+            raise ResearchError("browser_budget")
+        return self._event("fixture_browser", "dispatched")
 
     def preflight(self, route):
         self.check()

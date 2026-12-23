@@ -26,9 +26,9 @@ def main():
             env=env,
         )
 
-        def run(*args, code=0):
+        def run(*args, code=0, module="web_research"):
             proc = subprocess.run(
-                [py, "-I", "-m", "web_research", *args],
+                [py, "-I", "-m", module, *args],
                 cwd=root,
                 env=env,
                 capture_output=True,
@@ -53,6 +53,14 @@ def main():
             assert ref["quote"] in block["text"]
             assert result["usage"]["network_calls"] == 0
             print(case, result["status"], ref["snapshot_id"], ref["block_id"], "recall OK")
+
+        result = run(
+            "--case", "dynamic", "--out", "fallback", code=2, module="web_research.browser"
+        )
+        assert result["usage"]["browser"]["reason"] == "browser_disabled"
+        assert result["usage"]["browser_navigations"] == 0
+        assert result["stop_reason"] == "dynamic_gap"
+        print("browser extra absent, static fallback OK")
 
 
 if __name__ == "__main__":

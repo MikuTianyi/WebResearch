@@ -48,6 +48,15 @@ def markdown(report):
     ]
     if data["subject"]:
         lines.extend([escape(data["subject"]), ""])
+    if browser := report.usage.get("browser"):
+        visits = report.usage["browser_navigations"]
+        count = str(visits) if visits is not None else "未确认"
+        lines.extend(
+            [
+                f"受控浏览器 · {escape(browser['reason'])} · 导航次数 {count}",
+                "",
+            ]
+        )
     lookup = {s["source_id"]: f"S{i}" for i, s in enumerate(data["sources"], 1)}
 
     def show(item):

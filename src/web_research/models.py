@@ -96,6 +96,7 @@ class Page:
     origin_status: int | None = None
     reason: str = ""
     redirect: str = ""
+    extractor_version: str = "static-v1"
 
 
 @dataclass(frozen=True)
