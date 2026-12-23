@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from web_research import Archive, Goal, ResearchError, Service
+from web_research import Archive, Goal, ReadRequest, ResearchError, Service
 from web_research.browser import isolated
 from web_research.browser._linux import command
 from web_research.browser.isolated import IsolatedReader, ScriptPin
@@ -30,6 +30,7 @@ def reply(**extra):
         peak_kib=10,
         version="100.0",
         script=False,
+        omitted=False,
         blocks=[["p", "Published in June"]],
     )
     return json.dumps({**template, **extra}).encode()
@@ -85,6 +86,16 @@ def test_automatic_budget_and_recall(monkeypatch, tmp_path):
     ctx.start_isolated_browser()
     with pytest.raises(ResearchError, match="browser_budget"):
         ctx.start_fixture_browser()
+
+
+def test_omitted_render_blocks_preserve_remaining_evidence(monkeypatch):
+    monkeypatch.setattr(HttpsReader, "fetch", lambda *_a, **_k: DYNAMIC)
+    fake_worker(monkeypatch, reply(omitted=True))
+    service = Service(reader=IsolatedReader(URL, GOAL))
+    result = service.read(ReadRequest("trial", "read", URL, GOAL))
+    assert (result.status, result.stop_reason) == ("partial", "truncated")
+    assert result.snapshot.omitted == ("render_limit",)
+    assert result.observations[0].quote == "Published in June"
 
 
 def test_no_upgrade_when_static_visible(monkeypatch):

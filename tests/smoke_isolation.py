@@ -20,6 +20,7 @@ def main():
             "http://[::1]:" + str(addresses[1].getsockname()[1]),
         ]
         document = """<p id="result">waiting</p><p hidden>hidden-canary</p>
+            <p>text&nbsp;with&#x200e;marks</p><p>excluded&#x202e;canary</p>
             <script>
             localStorage.setItem('probe','prior-session');
             document.querySelector('#result').textContent='loaded';
@@ -29,6 +30,8 @@ def main():
                 <script>fetch('{url}').catch(()=>{{}});</script>"""
         page, metrics = _replay(document)
         assert "loaded" in page.text and "hidden-canary" not in page.text
+        assert "text with marks" in page.text and "excluded" not in page.text
+        assert page.render_omitted and metrics["omitted"]
         print(
             "File canary, process and namespace checks, IPv4/IPv6 and DOM OK", metrics, flush=True
         )

@@ -19,14 +19,19 @@ _CSP = (
 _OBSERVE = r"""
 (() => {
  const out = [];
- let length = 0;
+ let length = 0, omitted = false;
  const shown = e => e && !e.closest('[hidden],[aria-hidden="true"],nav,footer,script,style,template,button,form,select,textarea,iframe,svg')
      && e.checkVisibility({opacityProperty:true,visibilityProperty:true});
  function add(kind,parts) {
-    if(!parts.some(t=>t.trim()))return;
-    if(parts.length>128 || parts.some(t=>t.length>16384) ||
-        (length+=parts.join('').length)>250000 || out.length>=4096)
-        throw new Error('limit');
+    parts=parts.map(t=>t.replace(/[\s\u200e\u200f]+/gu,' ').trim());
+    if(!parts.some(t=>t))return;
+    const size=parts.reduce((n,t)=>n+t.length,0);
+    if(parts.length>128 || parts.some(t=>t.length>16384 || /[\p{Cc}\p{Cf}\p{Cs}]/u.test(t)) ||
+        length+size>250000 || out.length>=4096){
+        omitted=true;
+        return;
+    }
+    length+=size;
     out.push([kind,...parts]);
  }
  let active=null, parts=[];
@@ -59,7 +64,7 @@ _OBSERVE = r"""
     parts.push(n.nodeValue);
  }
  flush();
- return out;
+ return [out,omitted];
 })()
 """
 
@@ -196,7 +201,7 @@ def observe(source, asset):
             )
             if "exceptionDetails" in value or page.url != _ORIGIN:
                 raise ValueError
-            result["blocks"] = value["result"]["value"]
+            result["blocks"], result["omitted"] = value["result"]["value"]
             context.close()
         finally:
             browser.close()

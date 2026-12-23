@@ -182,6 +182,8 @@ class Service:
                 )
             )
             ctx.check()
+            if page.render_omitted:
+                parsed = replace(parsed, omitted=parsed.omitted + ("render_limit",))
             reason = parsed.stop_reason
             if reason in {"restricted", "auth_required"}:
                 if supplied is None:

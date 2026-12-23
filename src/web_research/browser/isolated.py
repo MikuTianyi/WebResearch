@@ -84,7 +84,9 @@ def _replay(source, timeout=25, *, asset=None):
         result = json.loads(proc.stdout.decode(), object_pairs_hook=_object)
         if (
             not isinstance(result, dict)
-            or set(result) != {"attempts", "version", "blocks", "denied", "peak_kib", "script"}
+            or set(result)
+            != {"attempts", "version", "blocks", "denied", "peak_kib", "script", "omitted"}
+            or type(result["omitted"]) is not bool
             or type(result["script"]) is not bool
             or (result["script"] and not asset)
             or type(result["attempts"]) is not int
@@ -97,7 +99,10 @@ def _replay(source, timeout=25, *, asset=None):
         ):
             raise ValueError
         return Page(
-            _document(result.pop("blocks")), origin_status=200, extractor_version="isolated-dom-v1"
+            _document(result.pop("blocks")),
+            origin_status=200,
+            extractor_version="isolated-dom-v1",
+            render_omitted=result["omitted"],
         ), result
     except subprocess.TimeoutExpired:
         raise ResearchError("browser_timeout") from None
