@@ -41,14 +41,14 @@ def _status(status):
     )
 
 
-def _decode(res, *, policy):
+def _decode(res, *, policy, types=_TYPES):
     if len(res.body) > (MAX_POLICY if policy else MAX_BODY):
         raise ResearchError("too_large")
     if res.header("Content-Encoding").lower().strip() not in ("", "identity"):
         raise ResearchError("unsupported_encoding")
     header = res.header("Content-Type")
     media = header.partition(";")[0].strip().lower()
-    if media not in (("text/plain",) if policy else _TYPES):
+    if media not in (("text/plain",) if policy else types):
         raise ResearchError("unsupported_content")
     charset = re.search(r"""(?i);\s*charset\s*=\s*["']?([^;"'\s]+)""", header)
     label = charset[1].lower() if charset else "utf-8"
@@ -121,7 +121,7 @@ def _redirect(url, res):
         return ""
 
 
-def _read(transport, url, context, *, policy=False):
+def _read(transport, url, context, *, policy=False, types=_TYPES):
     result = None
 
     def classify(response):
@@ -130,7 +130,7 @@ def _read(transport, url, context, *, policy=False):
         if failure:
             return failure
         try:
-            text, media = _decode(response, policy=policy)
+            text, media = _decode(response, policy=policy, types=types)
             result = _parse_policy(text) if policy else Page(text, media, 200)
         except ResearchError as exc:
             return exc.reason
@@ -142,7 +142,7 @@ def _read(transport, url, context, *, policy=False):
             url,
             context=context,
             route="robots" if policy else "https",
-            accept="text/plain" if policy else ", ".join(_TYPES),
+            accept="text/plain" if policy else ", ".join(types),
             classify=classify,
         )
     except ResearchError as exc:
@@ -161,6 +161,8 @@ def _read(transport, url, context, *, policy=False):
 
 class HttpsReader:
     """Use a fresh TLS connection per dispatch. Inject transport only in trusted code."""
+
+    _types = _TYPES
 
     def __init__(self, transport=None):
         self.transport = transport
@@ -220,7 +222,7 @@ class HttpsReader:
             wait = delay - (context.now() - last[origin])
             if wait > 0:
                 context.wait(wait)
-            res, page = _read(self.transport, target, context)
+            res, page = _read(self.transport, target, context, types=self._types)
             last[origin] = context.now()
             if page.reason in {"rate_limited", "restricted", "auth_required"}:
                 # Never issue another request to this origin during the task.

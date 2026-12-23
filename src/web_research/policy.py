@@ -33,7 +33,7 @@ class Ledger:
             cost=None,
         )
         for event in self.events:
-            if event["route"] == "fixture_browser":
+            if event["route"] in {"fixture_browser", "isolated_browser"}:
                 usage["browser_navigations"] = event.get("navigations")
                 usage["browser"] = {
                     key: event.get(key)
@@ -45,6 +45,9 @@ class Ledger:
                         "served",
                         "elapsed_ms",
                         "cleanup_failed",
+                        "peak_kib",
+                        "denied",
+                        "script",
                     )
                 }
         return usage
@@ -100,10 +103,19 @@ class Context:
 
     def start_fixture_browser(self):
         """Offline fixture workers have a single-use budget and no network dispatch."""
+        return self._start_browser("fixture_browser")
+
+    def start_isolated_browser(self):
+        return self._start_browser("isolated_browser")
+
+    def _start_browser(self, route):
         self.check()
-        if any(event["route"] == "fixture_browser" for event in self.ledger.events):
+        if any(
+            event["route"] in {"fixture_browser", "isolated_browser"}
+            for event in self.ledger.events
+        ):
             raise ResearchError("browser_budget")
-        return self._event("fixture_browser", "dispatched")
+        return self._event(route, "dispatched")
 
     def preflight(self, route):
         self.check()
