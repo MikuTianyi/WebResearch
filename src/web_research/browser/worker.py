@@ -149,4 +149,12 @@ def run(name, channel):
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        from winjob import bind_worker
+
+        try:
+            _job = bind_worker()
+        except OSError:
+            print(json.dumps({"reason": "browser_disabled", "navigations": 0}))
+            raise SystemExit(0)
     print(json.dumps(run(*sys.argv[1:]), ensure_ascii=True))
