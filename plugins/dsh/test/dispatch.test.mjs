@@ -160,7 +160,7 @@ test('worker rejects broken replies and keeps DSH credentials out of the environ
   assert.equal(await recover('missing-python-executable-12345', url, 1000, new AbortController().signal), undefined)
 })
 
-test('HTTP HTML and text shells go directly to P2, network failures use P1 first', async t => {
+test('HTTP HTML and text shells and network failures all start with P1', async t => {
   const local = t.mock.fn(async () => ({ ...body, reader: 'native-dom-v1' }))
   const run = plugin.wrap(local)
   for (const html of [
@@ -175,7 +175,7 @@ test('HTTP HTML and text shells go directly to P2, network failures use P1 first
   await run(execution(), async () => page(200, 'Home\nProducts\nLoading...\nCopyright 2026'))
   await run(execution(), async () => failure('WEB_FETCH_TIMEOUT'))
   assert.deepEqual(local.mock.calls.map(c => c.arguments[3]),
-    ['browser', 'browser', 'browser', 'browser', 'cascade'])
+    Array(5).fill('cascade'))
 })
 
 test('preserve short facts, challenges, useful HTML and failed browser attempts', async t => {
@@ -192,7 +192,7 @@ test('preserve short facts, challenges, useful HTML and failed browser attempts'
   assert.equal(local.mock.callCount(), 0)
   const original = page(200, 'Loading...')
   assert.equal(await run(execution(), async () => original), original)
-  assert.equal(local.mock.callCount(), 1)
+  assert.deepEqual(local.mock.calls.map(c => c.arguments[3]), ['cascade', 'browser'])
 })
 
 test('DSH dispatch routes empty app + footer and truncated HTML head before rendering', async t => {
@@ -211,28 +211,63 @@ test('DSH dispatch routes empty app + footer and truncated HTML head before rend
     content = html
     assert.equal((await fetchPage(url)).value.body.content, html)
   }
-  assert.deepEqual(local.mock.calls.map(c => c.arguments[3]), ['browser', 'browser'])
+  assert.deepEqual(local.mock.calls.map(c => c.arguments[3]), ['cascade', 'cascade', 'cascade'])
 })
 
-test('truncated short results use bounded P1 and keep the original on weak candidates', async () => {
-  const source = page(200, 'Orbital mission')
-  source.value.truncated = true
-  for (const [candidate, accept] of [
-    [{...body, content: 'Orbital mission ' + 'verified details '.repeat(24)}, true],
-    [{...body, content: 'unrelated '.repeat(40)}, false],
-    [{...body, content: 'Orbital mission '.repeat(40), truncated: true}, false],
-    [undefined, false],
-  ]) {
-    let route
-    const run = plugin.wrap(async (_, ms, signal, mode) => {
-      route = mode
-      assert.ok(ms <= 8000)
-      return candidate
-    })
-    const result = await run(execution(), async () => source)
-    assert.equal(route, 'upgrade')
-    assert.equal(result === source, !accept)
+test('truncation always starts P1 irrespective of length or script resource names', async () => {
+  for (const text of ['42', 'x'.repeat(10000), 'x'.repeat(100000), '<script src="/captcha.js"></script><p>Fact</p>']) {
+    const original = page(200, text)
+    original.value.body.kind = 'html'
+    original.value.truncated = true
+    const routes = []
+    const result = await plugin.wrap(async (_, ms, signal, route) => {
+      routes.push(route)
+    })(execution(), async () => original)
+    assert.equal(result, original)
+    assert.deepEqual(routes, ['cascade'])
   }
+})
+
+test('complete but inadequate P1 lets P2 use the remaining budget, without duplicate attempts', async () => {
+  const original = page(200, 'Orbital mission')
+  original.value.truncated = true
+  const full = { ...body, content: 'Orbital mission ' + 'verified detail '.repeat(24) }
+  const browser = { ...full, reader: 'native-dom-v1' }
+  for (const [first, second, expected, calls] of [
+    [full, undefined, full, 1],
+    [body, browser, browser, 2],
+    [body, undefined, undefined, 2],
+    [body, {...browser, content: 'unrelated '.repeat(40)}, undefined, 2],
+    [{...full, truncated: true}, undefined, undefined, 1],
+    [{...body, content: 'Access denied'}, undefined, undefined, 1],
+    [undefined, undefined, undefined, 1],
+  ]) {
+    const routes = []
+    let budget = Infinity
+    const result = await plugin.wrap(async (_, ms, signal, route) => {
+      assert.ok(ms <= budget)
+      budget = ms
+      routes.push(route)
+      return routes.length === 1 ? first : second
+    })(execution(), async () => original)
+    assert.deepEqual(routes, ['cascade', 'browser'].slice(0, calls))
+    if (expected) assert.equal(result.value.body.content, expected.content)
+    else assert.equal(result, original)
+  }
+})
+
+test('cancellation during P1 prevents browser continuation', async () => {
+  const abort = new AbortController()
+  const original = page(200, 'Truncated')
+  original.value.truncated = true
+  let count = 0
+  const result = await plugin.wrap(async () => {
+    count++
+    abort.abort()
+    return body
+  })({ ...execution(), signal: abort.signal }, async () => original)
+  assert.equal(result, original)
+  assert.equal(count, 1)
 })
 
 test('HTML rendering cap triggers P1 even when upstream omitted the truncation flag', async () => {
@@ -240,5 +275,5 @@ test('HTML rendering cap triggers P1 even when upstream omitted the truncation f
   original.value.body.kind = 'html'
   let selected
   await plugin.wrap(async (_, ms, signal, route) => { selected = route })(execution(), async () => original)
-  assert.equal(selected, 'upgrade')
+  assert.equal(selected, 'cascade')
 })

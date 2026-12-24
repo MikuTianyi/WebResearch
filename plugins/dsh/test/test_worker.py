@@ -106,10 +106,19 @@ def test_direct_browser(monkeypatch, capsys):
     assert p2.call_count == 1
 
 
-def test_upgrade_does_not_escalate(monkeypatch):
-    monkeypatch.setattr(NativeReader, "fetch", Mock(side_effect=AssertionError))
-    p1 = Mock(return_value=Page(reason="timeout"))
+def test_truncated_static_escalates_once(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["worker.py", "--trace"])
+    p1 = Mock(return_value=Page("<p>Short</p>", render_omitted=True))
+    p2 = Mock(
+        return_value=Page("Full article", "text/plain", 200, extractor_version="native-dom-v1")
+    )
     monkeypatch.setattr(HttpsReader, "fetch", p1)
-    request = {"url": URL, "budgetMs": 7000, "route": "upgrade"}
-    assert invoke(monkeypatch, json.dumps(request).encode()) == {"ok": False}
-    assert p1.call_count == 1
+    monkeypatch.setattr(NativeReader, "fetch", p2)
+    request = {"url": URL, "budgetMs": 7000, "route": "cascade"}
+    assert invoke(monkeypatch, json.dumps(request).encode())["reader"] == "native-dom-v1"
+    assert capsys.readouterr().err.splitlines() == [
+        "p1:start",
+        "p1:received",
+        "p2:start",
+        "p2:received",
+    ]

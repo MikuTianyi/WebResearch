@@ -14,14 +14,14 @@ const networkFailures = new Set([
 
 // The HTTP provider returns HTML before DSH's model-facing Markdown renderer.
 // Only route high-confidence shells. An ordinary short answer is still useful.
-function shell(raw: string, html: boolean, truncated = false, sample?: { text: string }): boolean {
+function shell(raw: string, html: boolean, truncated = false, sample?: { text: string }): boolean | 'restricted' {
   if (!raw.trim()) return true
   if (raw.length > 512_000) return false
   let text = raw
   let mounted = false
   let scripted = false
   if (html) {
-    if (/captcha|access denied|verify you are human|just a moment|sign in to continue|too many requests|验证码|拒绝访问|请登录/i.test(raw)) return false
+    if (/<title\b[^>]*>\s*(?:captcha|access denied|verify you are human|just a moment|sign in to continue|too many requests|验证码|拒绝访问|请登录)/i.test(raw)) return 'restricted'
     const visible: string[] = []
     let chrome = ''
     let skip = ''
@@ -43,10 +43,10 @@ function shell(raw: string, html: boolean, truncated = false, sample?: { text: s
       if (/^(div|main|section)$/.test(name) && /\bid\s*=\s*["']?(?:root|app|__next|__nuxt)["'\s>]/i.test(token)) mounted = true
     }
     if (skip && !truncated) return false
-    if (truncated && !visible.some(line => line.trim())) return true
+    if ((truncated || /<title\b/i.test(raw)) && !visible.some(line => line.trim())) return true
     text = visible.join('\n').replace(/&nbsp;|&#160;/gi, ' ')
   }
-  if (/captcha|access denied|verify you are human|sign in to continue|too many requests|验证码|拒绝访问|请登录/i.test(text)) return false
+  if (/captcha|access denied|verify you are human|just a moment|sign in to continue|too many requests|验证码|拒绝访问|请登录/i.test(text)) return 'restricted'
   if (sample) {
     // Markdown link destinations inflate size and contribute no visible words.
     sample.text = text.replace(/\]\([^)\n]{0,4096}\)/g, ']').replace(/\s+/g, ' ').trim()
@@ -58,7 +58,7 @@ function shell(raw: string, html: boolean, truncated = false, sample?: { text: s
   return rest.every(x => /^(?:loading|正在加载|加载中|(?:please |you need to )?enable javascript(?: to (?:continue|run this app))?|javascript (?:is )?required|请启用javascript)[.…。! ]*$/i.test(x))
 }
 
-function decide(result: ToolExecutionResult, nativeTimedOut: boolean, sample: { text: string }): Route | undefined {
+function decide(result: ToolExecutionResult, nativeTimedOut: boolean, sample: { text: string }): 'cascade' | 'upgrade' | undefined {
   if (result.isError) {
     const code = result.error.info?.code
     if (nativeTimedOut && (code === 'WEB_ABORTED' || code === 'ABORTED')) return 'cascade'
@@ -78,14 +78,16 @@ function decide(result: ToolExecutionResult, nativeTimedOut: boolean, sample: { 
   if (body.kind !== 'html' && body.kind !== 'text') return
   // DSH 0.3.0-rc.4 also caps the HTML input before Markdown rendering.
   const cut = page.truncated === true || body.content.length > 200_000
-  if (shell(body.content.slice(0, 200_000), body.kind === 'html', cut, sample)) return 'browser'
-  if (cut && sample.text.length >= 8 && sample.text.length < 10_000) return 'upgrade'
+  const state = shell(body.content.slice(0, 200_000), body.kind === 'html', cut, sample)
+  if (state === 'restricted') return
+  if (state) return 'cascade'
+  if (cut) return sample.text ? 'upgrade' : 'cascade'
 }
 
 // Require a complete, materially longer candidate with overlapping vocabulary.
 // Never use the evaluation queries or host-specific rules to decide.
 function improves(before: string, candidate: Recovery): boolean {
-  if (candidate.truncated || candidate.reader !== 'static-v1' || candidate.content.length > 190_000) return false
+  if (candidate.truncated || candidate.content.length > 190_000) return false
   const after = candidate.content.replace(/\s+/g, ' ').trim()
   if (after.length < Math.max(200, before.length * 1.5)) return false
   const words = (s: string) => new Set(s.toLowerCase().match(/[\p{L}\p{N}]+/gu))
@@ -130,10 +132,30 @@ export function wrap(local: Recover, nativeMs = 10_000) {
     trace(route, started)
 
     try {
-      const recovered = await local(url, route === 'upgrade' ? Math.min(remaining, 8000) : remaining, upstream, route)
-      if (!recovered || upstream.aborted || shell(recovered.content, false)
-        || (route === 'upgrade' && !improves(sample.text, recovered))) {
-        trace('preserved', started)
+      let recovered = await local(url, remaining, upstream, 'cascade')
+      const assess = (candidate: Recovery | undefined) => {
+        if (!candidate) return 'no_result'
+        const state = shell(candidate.content, false)
+        if (state === 'restricted') return 'restricted'
+        if (state) return 'shell'
+        if (route === 'upgrade' && !improves(sample.text, candidate)) return 'no_gain'
+        return 'accepted'
+      }
+      let decision = assess(recovered)
+      // CascadeReader already tries P2 on failed or partial P1. Only a complete
+      // static result can have stopped it before the host's comparison.
+      if (recovered?.reader === 'static-v1' && !recovered.truncated
+        && (decision === 'no_gain' || decision === 'shell') && !upstream.aborted) {
+        trace('p1_' + decision, started)
+        const left = Math.floor(total - (performance.now() - started) - 100)
+        if (left >= 500) {
+          trace('browser', started)
+          recovered = await local(url, left, upstream, 'browser')
+          decision = assess(recovered)
+        } else trace('budget', started)
+      }
+      if (!recovered || upstream.aborted || decision !== 'accepted') {
+        trace(upstream.aborted ? 'cancelled' : 'preserved_' + decision, started)
         return original
       }
       trace(recovered.reader, started)
