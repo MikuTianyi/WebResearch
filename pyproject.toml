@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "web-research"
 version = "0.1.0"
+readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 description = "Read public webpages as Markdown or extract and verify relevant passages"
