@@ -56,6 +56,7 @@ def parser():
             )
             sub.add_argument("--script-url", help="Optional approved same-origin JS file")
             sub.add_argument("--script-sha256", help="Digest of the decoded UTF-8 script")
+            sub.add_argument("--recipe", help="Reviewed read-only template bound to the exact page")
         else:
             sub.add_argument("--file", type=Path, required=True)
     return root
@@ -73,11 +74,20 @@ def _run(args):
         if args.script_url is not None or args.script_sha256 is not None:
             if not (args.isolated and args.script_url and args.script_sha256):
                 raise ResearchError("invalid_script_pin")
+        recipe = None
+        if args.recipe is not None:
+            from .browser.recipes import RECIPES
+
+            if not args.isolated or args.recipe not in RECIPES:
+                raise ResearchError("invalid_recipe")
+            recipe = RECIPES[args.recipe]
         if args.isolated:
             from .browser.isolated import IsolatedReader, ScriptPin
 
             pin = ScriptPin(args.script_url, args.script_sha256) if args.script_url else None
-            reader = IsolatedReader(args.url, goal, strategy=args.isolated, script=pin)
+            reader = IsolatedReader(
+                args.url, goal, strategy=args.isolated, script=pin, recipe=recipe
+            )
     elif args.cmd == "import-snapshot":
         data = read_local(args.file)
         if args.file.suffix.lower() not in (".txt", ".html", ".htm"):

@@ -30,6 +30,8 @@ def reply(**extra):
         peak_kib=10,
         version="100.0",
         script=False,
+        served=0,
+        actions=0,
         omitted=False,
         blocks=[["p", "Published in June"]],
     )
@@ -37,10 +39,13 @@ def reply(**extra):
 
 
 def fake_worker(monkeypatch, output):
+    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test")
+    monkeypatch.setenv("WSLENV", "BRAVE_SEARCH_API_KEY")
     monkeypatch.setattr(isolated, "_launcher", lambda: ["synthetic-test"])
 
     def worker(cmd, **kw):
         assert cmd == ["synthetic-test"]
+        assert not {"BRAVE_SEARCH_API_KEY", "WSLENV", "PYTHONPATH"} & kw["env"].keys()
         assert kw["stderr"] == subprocess.DEVNULL and kw["timeout"] <= 25
         return subprocess.CompletedProcess(cmd, 0, output)
 
@@ -56,6 +61,8 @@ def fake_worker(monkeypatch, output):
         Page(origin_status=302, redirect=URL),
         Page("Loading...", "text/plain", 200),
         Page("<h1>Access denied</h1>", origin_status=200),
+        Page("<title>Just a moment...</title><p>Loading...</p>", origin_status=200),
+        Page("<h1>Verify you are a human</h1>", origin_status=200),
         Page("<input type=password>", origin_status=200),
     ],
 )

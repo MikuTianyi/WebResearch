@@ -15,7 +15,16 @@ from ..extraction import extract
 from ..models import MAX_BYTES, Goal, Page, Profile, ResearchError
 from ..policy import Context
 from ..readers import HttpsReader, validate_url
+from .broker import Broker, Recipe
 from .protocol import _object
+
+
+def _environment():
+    keys = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP")
+    # Do not forward API tokens, WSLENV, Python overrides or proxy configuration.
+    if sys.platform == "linux":
+        keys = ("HOME", "LANG", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+    return {key: os.environ[key] for key in keys if key in os.environ}
 
 
 def _launcher():
@@ -66,29 +75,62 @@ def _document(blocks):
     return markup
 
 
-def _replay(source, timeout=25, *, asset=None):
-    payload = json.dumps([source, asset], ensure_ascii=False).encode("utf8")
+def _replay(source, timeout=25, *, asset=None, broker=None):
+    plan = broker.recipe.wire(broker.context.url) if broker else None
+    payload = json.dumps([source, asset, plan], ensure_ascii=False).encode("utf8") + b"\n"
     if len(source.encode()) > MAX_BYTES or not source or timeout <= 0 or len(payload) > 3 * 2**20:
         raise ResearchError("browser_disabled")
     try:
-        proc = subprocess.run(
-            _launcher(),
-            input=payload,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=min(25, timeout),
-            check=True,
-        )
-        if len(proc.stdout) > 2**20:
+        if broker:
+            raw = broker.run(
+                [*_launcher(), "broker"], payload, min(25, timeout), env=_environment()
+            )
+        else:
+            raw = subprocess.run(
+                _launcher(),
+                input=payload,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=min(25, timeout),
+                check=True,
+                env=_environment(),
+            ).stdout
+        if len(raw) > 2**20:
             raise ValueError
-        result = json.loads(proc.stdout.decode(), object_pairs_hook=_object)
+        result = json.loads(raw.decode(), object_pairs_hook=_object)
+        if (
+            isinstance(result, dict)
+            and set(result) == {"failure", "peak_kib"}
+            and result["failure"] in ("browser_error", "browser_timeout")
+        ):
+            raise ResearchError(result["failure"])
         if (
             not isinstance(result, dict)
             or set(result)
-            != {"attempts", "version", "blocks", "denied", "peak_kib", "script", "omitted"}
+            != {
+                "attempts",
+                "version",
+                "blocks",
+                "denied",
+                "peak_kib",
+                "script",
+                "omitted",
+                "served",
+                "actions",
+            }
             or type(result["omitted"]) is not bool
             or type(result["script"]) is not bool
-            or (result["script"] and not asset)
+            or type(result["served"]) is not int
+            or result["served"] != (len(broker.used) if broker else 0)
+            or type(result["actions"]) is not int
+            or result["actions"]
+            != (sum(s.action != "wait" for s in broker.recipe.steps) if broker else 0)
+            or (result["script"] and not asset and not broker)
+            or (
+                broker
+                and result["script"]
+                != any(broker.recipe.resources[i].kind == "script" for i in broker.used)
+            )
             or type(result["attempts"]) is not int
             or result["attempts"] != 1
             or any(
@@ -104,6 +146,8 @@ def _replay(source, timeout=25, *, asset=None):
             extractor_version="isolated-dom-v1",
             render_omitted=result["omitted"],
         ), result
+    except ResearchError:
+        raise
     except subprocess.TimeoutExpired:
         raise ResearchError("browser_timeout") from None
     except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, RecursionError):
@@ -112,6 +156,7 @@ def _replay(source, timeout=25, *, asset=None):
 
 class _ScriptReader(HttpsReader):
     _types = ("text/javascript", "application/javascript")
+    _body_limit = 256 * 1024
 
 
 @dataclass(frozen=True)
@@ -153,7 +198,7 @@ class ScriptPin:
 class IsolatedReader:
     """One explicit URL + open question. No implicit public browser in Service defaults."""
 
-    def __init__(self, url, goal, *, strategy="auto", script=None):
+    def __init__(self, url, goal, *, strategy="auto", script=None, recipe=None):
         self.url = validate_url(url)
         if (
             not isinstance(goal, Goal)
@@ -163,6 +208,11 @@ class IsolatedReader:
         ):
             raise ResearchError("browser_disabled")
         self.goal = goal
+        if recipe is not None:
+            if script or not isinstance(recipe, Recipe):
+                raise ResearchError("invalid_recipe")
+            recipe.wire(self.url)
+        self.recipe = recipe
         if script is not None:
             if not isinstance(script, ScriptPin):
                 raise ResearchError("invalid_script_pin")
@@ -192,7 +242,12 @@ class IsolatedReader:
         # Layout tables can stop the static parser before it reaches any prose.
         # Reconstruct only visible text, never infer a cross-table field mapping.
         layout_gap = before.stop_reason == "shell" and "nested_table" in before.omitted
-        if self.strategy == "auto" and not layout_gap and before.stop_reason != "dynamic_gap":
+        planned_gap = self.recipe and (
+            not self.goal.query or before.stop_reason in ("not_observed", "shell")
+        )
+        if self.strategy == "auto" and not (
+            layout_gap or planned_gap or before.stop_reason == "dynamic_gap"
+        ):
             return original
         context.check()
         asset = None
@@ -206,9 +261,12 @@ class IsolatedReader:
             except ResearchError as exc:
                 context.note(exc.reason)
                 return original
+        broker = Broker(self.recipe, context) if self.recipe else None
         seq = context.start_isolated_browser()
         try:
-            page, metrics = _replay(original.text, min(20, context.remaining()), asset=asset)
+            page, metrics = _replay(
+                original.text, min(20, context.remaining()), asset=asset, broker=broker
+            )
         except ResearchError as exc:
             context.finish(seq, reason=exc.reason)
             context.note("static_fallback")
@@ -222,6 +280,8 @@ class IsolatedReader:
             peak_kib=metrics["peak_kib"],
             denied=metrics["denied"],
             script=metrics["script"],
+            served=metrics["served"],
+            actions=metrics["actions"],
         )
         context.check()
         if (

@@ -181,7 +181,7 @@ def _get(url, headers, timeout, address, maximum):
                 conn.close()
 
 
-def exchange(transport, url, *, route, context, accept, token=None, classify):
+def exchange(transport, url, *, route, context, accept, token=None, classify, body_limit=MAX_BODY):
     """Account only dispatched calls. Classification errors do not leak responses."""
     url = validate_url(url).partition("#")[0]
     headers = {"User-Agent": "WebResearch/1.0", "Accept": accept, "Accept-Encoding": "identity"}
@@ -208,7 +208,7 @@ def exchange(transport, url, *, route, context, accept, token=None, classify):
     reason = "interrupted"
     try:
         if transport is None:
-            maximum = MAX_POLICY if route == "robots" else MAX_BODY
+            maximum = MAX_POLICY if route == "robots" else min(body_limit, MAX_BODY)
             response = _get(url, headers, timeout, address, maximum)
         else:
             response = transport(url, headers=headers, timeout=timeout)

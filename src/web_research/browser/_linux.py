@@ -9,10 +9,10 @@ from contextlib import ExitStack
 from pathlib import Path
 
 
-def command(base, marker):
+def command(base, marker, *, broker=False):
     # User systemd owns the whole control group, even if the Windows caller goes away.
     props = (
-        "RuntimeMaxSec=12",
+        "RuntimeMaxSec=19" if broker else "RuntimeMaxSec=12",
         "TimeoutStopSec=1",
         "KillMode=control-group",
         "TasksMax=96",
@@ -131,7 +131,7 @@ def main():
         marker = stack.enter_context(tempfile.NamedTemporaryFile(dir="/tmp"))
         marker.write(os.urandom(32))
         marker.flush()
-        cmd = command(base, marker.name)
+        cmd = command(base, marker.name, broker=sys.argv[1:] == ["broker"])
         listeners = []
         for af, host in [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")]:
             sock = stack.enter_context(socket.socket(af, socket.SOCK_STREAM))
@@ -142,7 +142,18 @@ def main():
             cmd.append(str(sock.getsockname()[1]))
         # Forward stdin untouched. Never read an untrusted page into the supervisor.
         with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
-            payload = proc.stdout.read(2**20 + 1)
+            # Relay only single-use capability indices, never an arbitrary URL.
+            seen = set()
+            while True:
+                payload = proc.stdout.readline(2**20 + 1)
+                if not payload.startswith(b"?"):
+                    break
+                if payload not in (b"?0\n", b"?1\n", b"?2\n", b"?3\n") or payload in seen:
+                    proc.kill()
+                    return 1
+                seen.add(payload)
+                sys.stdout.buffer.write(payload)
+                sys.stdout.buffer.flush()
             if len(payload) > 2**20:
                 proc.kill()
                 return 1

@@ -121,7 +121,7 @@ def _redirect(url, res):
         return ""
 
 
-def _read(transport, url, context, *, policy=False, types=_TYPES):
+def _read(transport, url, context, *, policy=False, types=_TYPES, body_limit=MAX_BODY):
     result = None
 
     def classify(response):
@@ -129,6 +129,8 @@ def _read(transport, url, context, *, policy=False, types=_TYPES):
         failure = _status(response.status)
         if failure:
             return failure
+        if len(response.body) > body_limit:
+            return "too_large"
         try:
             text, media = _decode(response, policy=policy, types=types)
             result = _parse_policy(text) if policy else Page(text, media, 200)
@@ -144,6 +146,7 @@ def _read(transport, url, context, *, policy=False, types=_TYPES):
             route="robots" if policy else "https",
             accept="text/plain" if policy else ", ".join(types),
             classify=classify,
+            body_limit=body_limit,
         )
     except ResearchError as exc:
         if exc.reason in {"dns_error", "dns_busy", "non_public_address", "timeout"}:
@@ -163,6 +166,7 @@ class HttpsReader:
     """Use a fresh TLS connection per dispatch. Inject transport only in trusted code."""
 
     _types = _TYPES
+    _body_limit = MAX_BODY
 
     def __init__(self, transport=None):
         self.transport = transport
@@ -222,7 +226,9 @@ class HttpsReader:
             wait = delay - (context.now() - last[origin])
             if wait > 0:
                 context.wait(wait)
-            res, page = _read(self.transport, target, context, types=self._types)
+            res, page = _read(
+                self.transport, target, context, types=self._types, body_limit=self._body_limit
+            )
             last[origin] = context.now()
             if page.reason in {"rate_limited", "restricted", "auth_required"}:
                 # Never issue another request to this origin during the task.

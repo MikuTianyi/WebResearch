@@ -16,7 +16,10 @@ _AUTH = re.compile(
     re.IGNORECASE,
 )
 _DENIED = re.compile(
-    r"^(?:拒绝访问|访问受限|请完成人机验证|access denied\b|verify you are human\b)", re.IGNORECASE
+    r"^(?:拒绝访问|访问受限|请完成人机验证|access denied\b|verify (?:that )?you are (?:a )?human\b|"
+    r"403 forbidden\b|checking your browser\b|just a moment\.{2,}|security verification\b|"
+    r"please (?:complete|solve) (?:the )?captcha\b)",
+    re.IGNORECASE,
 )
 _SENTENCE = re.compile(r".+?(?:[。！？!?\n；;]|\.(?=\s)|$)")
 _VERSION = re.compile(r"(?<![0-9.])\d+(?:\.\d+)+(?![\d.])")

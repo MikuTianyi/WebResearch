@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 _ORIGIN = "https://document.invalid/"
 _CSP = (
@@ -124,11 +125,72 @@ def check():
         raise PermissionError
 
 
-def observe(source, asset):
+def _resource(index):
+    sys.stdout.buffer.write(b"?" + str(index).encode() + b"\n")
+    sys.stdout.buffer.flush()
+    data = sys.stdin.buffer.readline(3 * 2**20 + 1)
+    if not data.endswith(b"\n"):
+        raise ValueError
+    return json.loads(data)
+
+
+def _step(page, document, step):
+    action, target, label, ready, count, fragment = step
+    if (
+        page.url != document
+        or page.locator("input[type=password],iframe[src*='captcha' i], [id*='captcha' i]").count()
+    ):
+        raise ValueError
+    if action == "click":
+        control = page.locator(target).and_(page.get_by_text(label, exact=True))
+        if (
+            control.count() != 1
+            or not control.is_visible()
+            or control.inner_text().strip() != label
+        ):
+            raise ValueError
+        if not control.evaluate("""el => !el.closest('form') && !el.hasAttribute('form')
+            && !el.hasAttribute('download') && !el.hasAttribute('target')
+            && (el.matches('button:not([type]),button[type=button]') ||
+                el.matches('a[href="#"]'))"""):
+            raise ValueError
+        control.click(timeout=1200)
+        if fragment:
+            document = document.partition("#")[0] + "#" + fragment
+    elif action == "scroll":
+        page.mouse.wheel(0, 10000)
+    elif action != "wait":
+        raise ValueError
+    region = page.locator(ready).nth(count - 1)
+    region.wait_for(state="visible", timeout=11500)
+    previous = ""
+    for _ in range(5):
+        if page.url != document:
+            raise ValueError
+        current = region.inner_text(timeout=800).strip()
+        if current and previous == current and region.is_visible():
+            return document
+        previous = current
+        page.wait_for_timeout(300)
+    raise ValueError
+
+
+def observe(source, asset, plan):
     sys.path.insert(0, "/runtime")
     from playwright.sync_api import sync_playwright
 
-    result = {"attempts": 0, "denied": 0, "script": False}
+    document = plan["document"] if plan else _ORIGIN
+    grants = plan["grants"] if plan else {}
+    served = set()
+    csp = _CSP
+    if plan:
+        origins = {"https://" + urlsplit(u).netloc for u in grants if grants[u] == "script"}
+        csp = (
+            csp.replace("connect-src 'none'", "connect-src 'self'")
+            .replace("style-src 'unsafe-inline'", "style-src 'self' 'unsafe-inline'")
+            .replace("script-src 'self'", "script-src 'self' " + " ".join(sorted(origins)))
+        )
+    result = {"attempts": 0, "denied": 0, "script": False, "actions": 0, "served": 0}
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             chromium_sandbox=True,
@@ -148,7 +210,7 @@ def observe(source, asset):
                 req = route.request
                 if (
                     not result["attempts"]
-                    and req.url == _ORIGIN
+                    and req.url == document
                     and req.method == "GET"
                     and req.resource_type == "document"
                     and req.frame == page.main_frame
@@ -157,7 +219,7 @@ def observe(source, asset):
                     route.fulfill(
                         body=source,
                         content_type="text/html; charset=utf-8",
-                        headers={"Content-Security-Policy": _CSP, "Cache-Control": "no-store"},
+                        headers={"Content-Security-Policy": csp, "Cache-Control": "no-store"},
                     )
                 elif (
                     asset
@@ -175,6 +237,34 @@ def observe(source, asset):
                         content_type="application/javascript; charset=utf-8",
                         headers={"Cache-Control": "no-store"},
                     )
+                elif (
+                    result["attempts"] == 1
+                    and req.url in grants
+                    and req.url not in served
+                    and req.method == "GET"
+                    and req.frame == page.main_frame
+                    and not req.redirected_from
+                    and req.resource_type
+                    in {"script": ("script",), "style": ("stylesheet",), "json": ("xhr", "fetch")}[
+                        grants[req.url]
+                    ]
+                ):
+                    served.add(req.url)
+                    kind = grants[req.url]
+                    body = _resource(list(grants).index(req.url))
+                    result["served"] += 1
+                    if kind == "script":
+                        result["script"] = True
+                    media = {
+                        "script": "application/javascript",
+                        "json": "application/json",
+                        "style": "text/css",
+                    }[kind]
+                    route.fulfill(
+                        body=body,
+                        content_type=media + "; charset=utf-8",
+                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                    )
                 else:
                     result["denied"] += 1
                     route.abort()
@@ -184,11 +274,16 @@ def observe(source, asset):
             context.on("page", lambda other: other.close())
             page.on("dialog", lambda dialog: dialog.dismiss())
             page.on("download", lambda download: download.cancel())
-            page.goto(_ORIGIN, wait_until="load")
-            page.wait_for_timeout(250)
+            page.goto(document, wait_until="domcontentloaded", timeout=11500)
+            if plan:
+                for step in plan["steps"]:
+                    document = _step(page, document, step)
+                    result["actions"] += int(step[0] != "wait")
+            else:
+                page.wait_for_timeout(300)
             # A CSP-blocked iframe can leave an inert frame entry. Observe only
             # the authorized main document, never follow or inspect subframes.
-            if page.url != _ORIGIN or result["attempts"] != 1:
+            if page.url != document or result["attempts"] != 1:
                 raise ValueError
             session = context.new_cdp_session(page)
             frame = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
@@ -204,9 +299,16 @@ def observe(source, asset):
                     "timeout": 1600,
                 },
             )
-            if "exceptionDetails" in value or page.url != _ORIGIN:
+            if "exceptionDetails" in value or page.url != document:
                 raise ValueError
             result["blocks"], result["omitted"] = value["result"]["value"]
+            if plan:
+                # Some reviewed regions contain a heading as the entire answer.
+                region = page.locator(plan["steps"][-1][3]).nth(plan["steps"][-1][4] - 1)
+                label = region.inner_text(timeout=500).strip()
+                for row in result["blocks"]:
+                    if row[0] in ("h1", "h2", "h3", "h4", "h5", "h6") and row[1] == label:
+                        row[0] = "p"
             context.close()
         finally:
             browser.close()
@@ -226,11 +328,16 @@ def main():
         check=True,
         timeout=2,
     )
-    data = sys.stdin.buffer.read(3 * 2**20 + 1)
-    if len(data) > 3 * 2**20:
+    data = sys.stdin.buffer.readline(3 * 2**20 + 1)
+    if len(data) > 3 * 2**20 or not data.endswith(b"\n"):
         raise ValueError
-    source, asset = json.loads(data.decode("utf8"))
-    result = observe(source, asset)
+    source, asset, plan = json.loads(data.decode("utf8"))
+    try:
+        result = observe(source, asset, plan)
+    except Exception as exc:
+        # Never serialize page-controlled exception text, URLs, or call stacks.
+        code = "browser_timeout" if type(exc).__name__ == "TimeoutError" else "browser_error"
+        result = {"failure": code}
     result["peak_kib"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     payload = json.dumps(result, ensure_ascii=False).encode("utf8")
     if len(payload) > 2**20:
