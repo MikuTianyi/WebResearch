@@ -40,6 +40,13 @@ def parser():
             sub.add_argument("--block", required=True)
             continue
         sub.add_argument("--out", type=Path, required=True, help="New private directory")
+        if name in {"read", "search"}:
+            sub.add_argument(
+                "--fetch-first",
+                choices=("deepseek",),
+                help="Send public URLs to DeepSeek Fetch, then use P1 and native P2",
+            )
+            sub.add_argument("--fetch-key-file", type=Path, help="Local DeepSeek key file")
         if name == "demo":
             sub.add_argument("--case", choices=["release", "music"], required=True)
         elif name == "search":
@@ -73,6 +80,16 @@ def _run(args):
         block = Archive().recall(args.run, args.snapshot, args.block)
         sys.stdout.write(encode(block))
         return 0
+    if args.cmd in {"read", "search"}:
+        if args.fetch_key_file and not args.fetch_first:
+            raise ResearchError("invalid_arguments")
+        if args.fetch_first and (
+            args.isolated
+            or args.recipe
+            or getattr(args, "script_url", None)
+            or getattr(args, "script_sha256", None)
+        ):
+            raise ResearchError("invalid_arguments")
     if args.cmd == "read":
         validate_url(args.url)
         goal = Goal(query=args.query)
@@ -109,6 +126,16 @@ def _run(args):
         data = read_local(args.file)
         if args.file.suffix.lower() not in (".txt", ".html", ".htm"):
             raise ResearchError("unsupported_content")
+    if getattr(args, "fetch_first", None):
+        from .cascade import CascadeReader
+        from .readers.deepseek import DeepSeekFetch
+
+        key = (
+            read_local(args.fetch_key_file, 2048).decode("utf-8-sig").strip()
+            if args.fetch_key_file
+            else None
+        )
+        reader = CascadeReader(DeepSeekFetch(key=key))
     reserve(args.out)
     if args.cmd == "demo":
         service, question, goal = demo(args.case)

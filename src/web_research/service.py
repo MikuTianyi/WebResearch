@@ -138,7 +138,7 @@ class Service:
             Context(ledger).note("request_reused")
             return result
         ledger.limits = ledger.limits.tighten(req.limits)
-        ctx = Context(ledger, url, goal=req.goal)
+        ctx = Context(ledger, url, goal=req.goal, profile=self._profile(req.goal))
         start = len(ledger.events)
         task.requests[req.request_id] = (req, None)
         snap = None
@@ -274,6 +274,11 @@ class Service:
                     stop_reason=r.stop_reason,
                     redirect=r.redirect,
                     fields=r.fields,
+                    **(
+                        {"reader": s.extractor_version}
+                        if s and s.extractor_version in ("deepseek-fetch-v1", "native-dom-v1")
+                        else {}
+                    ),
                 )
             )
         reason = error or next((r.stop_reason for r in results if r.status != "ready"), "")
@@ -308,7 +313,7 @@ class Service:
             status, reason = "complete", "goal_met" if goal.required else "checked"
         Context(task.ledger).note(reason)
         task.cache.clear()
-        # Provider results are transient. Only independently observed page evidence is archived.
+        # Search snippets are transient. Fetch excerpts carry their own reader label.
         kept = tuple(c for c in candidates if c.provider == "fixture" and self.mode == "demo")
         profile = self._profile(goal)
         task.report = Report(

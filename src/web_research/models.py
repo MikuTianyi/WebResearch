@@ -98,6 +98,7 @@ class Page:
     redirect: str = ""
     extractor_version: str = "static-v1"
     render_omitted: bool = False
+    policy_only: bool = False
 
 
 @dataclass(frozen=True)

@@ -167,10 +167,10 @@ class HttpsReader:
 
     _types = _TYPES
     _body_limit = MAX_BODY
-    _retry_transient = True
 
-    def __init__(self, transport=None):
+    def __init__(self, transport=None, *, retry_transient=True):
         self.transport = transport
+        self._retry_transient = retry_transient
 
     def _policy(self, origin, context):
         policies = context.state.setdefault("policies", {})
@@ -211,10 +211,10 @@ class HttpsReader:
             policy = self._policy(origin, context)
         if isinstance(policy, Page):
             # A robots status is not the target document's HTTP status.
-            return Page(reason=policy.reason)
+            return Page(reason=policy.reason, policy_only=True)
         if not policy.can_fetch(_AGENT, target):
             context.note("robots_denied")
-            return Page(reason="robots_denied")
+            return Page(reason="robots_denied", policy_only=True)
 
         delay = policy.crawl_delay(_AGENT) or 0
         rate = policy.request_rate(_AGENT)

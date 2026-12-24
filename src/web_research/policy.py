@@ -61,11 +61,12 @@ class Ledger:
 
 
 class Context:
-    def __init__(self, ledger=None, url="", *, goal=None):
+    def __init__(self, ledger=None, url="", *, goal=None, profile=None):
         self.ledger = ledger or Ledger()
         self.state = self.ledger.state
         self.url = url
         self.goal = goal
+        self.profile = profile
         limits = self.ledger.limits
         self.deadline = self.ledger.start + limits.deadline_ms / 1000
         if url:

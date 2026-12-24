@@ -136,7 +136,7 @@ def _shutdown(sock):
         pass
 
 
-def _get(url, headers, timeout, address, maximum):
+def _request(url, headers, timeout, address, maximum, *, payload=None):
     limit = time.monotonic() + timeout
 
     def remaining():
@@ -165,7 +165,10 @@ def _get(url, headers, timeout, address, maximum):
             try:
                 target = parts.path + ("?" + parts.query if parts.query else "")
                 conn.request(
-                    "GET", target, headers={**headers, "Host": parts.netloc, "Connection": "close"}
+                    "GET" if payload is None else "POST",
+                    target,
+                    body=payload,
+                    headers={**headers, "Host": parts.netloc, "Connection": "close"},
                 )
                 with conn.getresponse() as res:
                     names = ("Content-Type", "Content-Encoding", "Retry-After", "Location")
@@ -181,11 +184,31 @@ def _get(url, headers, timeout, address, maximum):
                 conn.close()
 
 
-def exchange(transport, url, *, route, context, accept, token=None, classify, body_limit=MAX_BODY):
+def exchange(
+    transport,
+    url,
+    *,
+    route,
+    context,
+    accept,
+    token=None,
+    classify,
+    body_limit=MAX_BODY,
+    payload=None,
+):
     """Account only dispatched calls. Classification errors do not leak responses."""
     url = validate_url(url).partition("#")[0]
     headers = {"User-Agent": "WebResearch/1.0", "Accept": accept, "Accept-Encoding": "identity"}
-    if token is not None:
+    if payload is not None:
+        if (
+            route != "https"
+            or url != "https://api.deepseek.com/v1/tools/fetch"
+            or not token
+            or not isinstance(payload, bytes)
+        ):
+            raise ResearchError("invalid_endpoint")
+        headers.update({"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    elif token is not None:
         if (
             route != "search"
             or url.partition("?")[0] != "https://api.search.brave.com/res/v1/web/search"
@@ -193,7 +216,10 @@ def exchange(transport, url, *, route, context, accept, token=None, classify, bo
             raise ResearchError("invalid_endpoint")
         headers["X-Subscription-Token"] = token
     context.preflight(route)
-    end = context.now() + min(8 if route == "search" else 6, context.remaining())
+    provider = route == "search" or payload is not None
+    end = context.now() + min(
+        10 if payload is not None else 8 if provider else 6, context.remaining()
+    )
     if transport is None:
         timeout = end - context.now()
         if timeout <= 0:
@@ -209,7 +235,9 @@ def exchange(transport, url, *, route, context, accept, token=None, classify, bo
     try:
         if transport is None:
             maximum = MAX_POLICY if route == "robots" else min(body_limit, MAX_BODY)
-            response = _get(url, headers, timeout, address, maximum)
+            response = _request(url, headers, timeout, address, maximum, payload=payload)
+        elif payload is not None:
+            response = transport(url, headers=headers, timeout=timeout, payload=payload)
         else:
             response = transport(url, headers=headers, timeout=timeout)
         context.check()
@@ -231,8 +259,8 @@ def exchange(transport, url, *, route, context, accept, token=None, classify, bo
             event,
             reason=reason,
             size=len(response.body) if response else 0,
-            origin_status=status if route != "search" else None,
-            provider_status=status if route == "search" else None,
+            origin_status=None if provider else status,
+            provider_status=status if provider else None,
         )
     context.check()
     return response, reason

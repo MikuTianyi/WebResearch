@@ -88,6 +88,11 @@ def markdown(report):
     for source in data["sources"]:
         state = source["stop_reason"]
         detail = "已定位原文" if state == "ready" else reason.get(state, state)
+        reader = {"deepseek-fetch-v1": "DeepSeek Fetch", "native-dom-v1": "Chromium"}.get(
+            source.get("reader")
+        )
+        if reader:
+            detail = reader + " · " + detail
         lines.append(
             f"- [{lookup[source['source_id']]}] {escape(source['url'] or source['visibility'])} "
             f"· {escape(detail)}"
