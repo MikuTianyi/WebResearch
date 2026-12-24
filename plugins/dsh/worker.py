@@ -4,16 +4,50 @@ import json
 import sys
 
 from web_research import CascadeReader, Limits, ResearchError, Service
+from web_research.browser.native import NativeReader
+from web_research.readers import HttpsReader
+
+
+class Stage:
+    def __init__(self, name, reader):
+        self.name = name
+        self.reader = reader
+
+    def note(self, reason):
+        if sys.argv[1:] == ["--trace"]:
+            print(f"{self.name}:{reason}", file=sys.stderr, flush=True)
+
+    def fetch(self, url, *, context):
+        self.note("start")
+        try:
+            page = self.reader.fetch(url, context=context)
+        except ResearchError as exc:
+            self.note(exc.reason)
+            raise
+        except OSError:
+            self.note("transport_error")
+            raise
+        self.note(page.reason or "received")
+        return page
 
 
 def recover(request):
-    if not isinstance(request, dict) or set(request) != {"url", "budgetMs"}:
+    if not isinstance(request, dict) or set(request) - {"route"} != {"url", "budgetMs"}:
         raise ValueError
     budget = request["budgetMs"]
     if type(budget) is not int or not 1 <= budget <= 30_000:
         raise ValueError
+    route = request.get("route", "cascade")
+    if route not in ("cascade", "browser"):
+        raise ValueError
+    browser = Stage("p2", NativeReader())
+    reader = (
+        browser
+        if route == "browser"
+        else CascadeReader(p1=Stage("p1", HttpsReader(retry_transient=False)), p2=browser)
+    )
     service = Service(
-        reader=CascadeReader(),
+        reader=reader,
         limits=Limits(url_ms=budget, deadline_ms=budget),
     )
     result = service.fetch_url(request["url"])

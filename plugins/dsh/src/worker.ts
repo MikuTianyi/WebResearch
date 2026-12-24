@@ -5,6 +5,14 @@ import { fileURLToPath } from 'node:url'
 const script = fileURLToPath(new URL('../worker.py', import.meta.url))
 const MAX_REPLY = 4 * 1024 * 1024
 
+export type Route = 'cascade' | 'browser'
+
+export function trace(event: string, started: number) {
+  if (process.env.WEBRESEARCH_TRACE === '1') {
+    console.error('[webresearch]', event, Math.round(performance.now() - started), 'ms')
+  }
+}
+
 export interface Recovery {
   content: string
   reader: 'static-v1' | 'native-dom-v1'
@@ -40,10 +48,20 @@ export function decode(bytes: Buffer): Recovery | undefined {
   } catch { /* Fail closed on incomplete or malformed output. */ }
 }
 
-export async function recover(python: string, url: string, ms: number, signal: AbortSignal) {
+export async function recover(python: string, url: string, ms: number, signal: AbortSignal, route: Route = 'cascade') {
   if (signal.aborted || ms < 500) return
-  const child = spawn(python, ['-I', '-B', script], {
-    windowsHide: true, shell: false, env: workerEnv(), stdio: ['pipe', 'pipe', 'ignore'],
+  const started = performance.now()
+  const child = spawn(python, ['-I', '-B', script, ...(process.env.WEBRESEARCH_TRACE === '1' ? ['--trace'] : [])], {
+    windowsHide: true, shell: false, env: workerEnv(), stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  // Never forward arbitrary subprocess stderr to the host.
+  let pending = ''
+  child.stderr.on('data', (chunk: Buffer) => {
+    const lines = (pending + chunk.toString('utf8')).split('\n')
+    pending = lines.pop()!.slice(0, 80)
+    for (const line of lines) {
+      if (/^p[12]:[a-z_]{1,48}\r?$/.test(line)) trace(line.trim(), started)
+    }
   })
   return new Promise<Recovery | undefined>((resolve) => {
     let failed = false
@@ -68,6 +86,6 @@ export async function recover(python: string, url: string, ms: number, signal: A
       signal.removeEventListener('abort', stop)
       resolve(!failed && !signal.aborted && code === 0 ? decode(Buffer.concat(chunks)) : undefined)
     })
-    child.stdin.end(JSON.stringify({ url, budgetMs: Math.min(30_000, ms - 250) }))
+    child.stdin.end(JSON.stringify({ url, route, budgetMs: Math.min(30_000, ms - 250) }))
   })
 }

@@ -159,3 +159,57 @@ test('worker rejects broken replies and keeps DSH credentials out of the environ
   }
   assert.equal(await recover('missing-python-executable-12345', url, 1000, new AbortController().signal), undefined)
 })
+
+test('HTTP HTML and text shells go directly to P2, network failures use P1 first', async t => {
+  const local = t.mock.fn(async () => ({ ...body, reader: 'native-dom-v1' }))
+  const run = plugin.wrap(local)
+  for (const html of [
+    '<title>App</title><div id="root"></div><script>hydrate()</script>',
+    '<nav>Home</nav><main>Loading...</main><footer>Copyright 2026</footer>',
+    '<div id="app"><noscript>You need to enable JavaScript to run this app.</noscript></div>',
+  ]) {
+    const original = page(200, html)
+    original.value.body.kind = 'html'
+    assert.equal((await run(execution(), async () => original)).value.body.content, body.content)
+  }
+  await run(execution(), async () => page(200, 'Home\nProducts\nLoading...\nCopyright 2026'))
+  await run(execution(), async () => failure('WEB_FETCH_TIMEOUT'))
+  assert.deepEqual(local.mock.calls.map(c => c.arguments[3]),
+    ['browser', 'browser', 'browser', 'browser', 'cascade'])
+})
+
+test('preserve short facts, challenges, useful HTML and failed browser attempts', async t => {
+  const local = t.mock.fn(async () => ({ ...body, content: 'Loading...' }))
+  const run = plugin.wrap(local)
+  for (const html of [
+    '<div id="app">42</div>', '<div id="root">Verify you are human</div>',
+    '<article>3.14</article><aside>Loading...</aside>', '<div id="root">请登录</div>',
+  ]) {
+    const original = page(200, html)
+    original.value.body.kind = 'html'
+    assert.equal(await run(execution(), async () => original), original)
+  }
+  assert.equal(local.mock.callCount(), 0)
+  const original = page(200, 'Loading...')
+  assert.equal(await run(execution(), async () => original), original)
+  assert.equal(local.mock.callCount(), 1)
+})
+
+test('DSH dispatch routes empty app + footer and truncated HTML head before rendering', async t => {
+  const { ctx, fetchPage } = await harness()
+  const local = t.mock.fn(async () => ({ ...body, reader: 'native-dom-v1' }))
+  ctx.on('tools/execute', plugin.wrap(local))
+  let content = '<div id="app"></div><footer>Demo instructions</footer><script>boot()</script>'
+  t.mock.method(ctx.web, 'fetch', async () => ({
+    url, statusCode: 200, body: { kind: 'html', content }, truncated: true,
+  }))
+  for (const html of [content, '<head><title>Report</title><style>body {']) {
+    content = html
+    assert.equal((await fetchPage(url)).value.body.content, body.content)
+  }
+  for (const html of ['<title>Access denied</title><div id="app"></div>', '<p>42</p>']) {
+    content = html
+    assert.equal((await fetchPage(url)).value.body.content, html)
+  }
+  assert.deepEqual(local.mock.calls.map(c => c.arguments[3]), ['browser', 'browser'])
+})

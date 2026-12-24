@@ -1,36 +1,77 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDispatchExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
-import { interpreter, recover, type Recovery } from './worker.js'
+import { interpreter, recover, trace, type Route, type Recovery } from './worker.js'
 
 export const name = 'webresearch-fallback'
 export const inject = ['tools']
 
-type Recover = (url: string, ms: number, signal: AbortSignal) => Promise<Recovery | undefined>
+type Recover = (url: string, ms: number, signal: AbortSignal, route: Route) => Promise<Recovery | undefined>
 
 const networkFailures = new Set([
   'WEB_FETCH_TIMEOUT', 'WEB_FETCH_CONNECTION_TIMEOUT', 'WEB_FETCH_NETWORK_UNREACHABLE',
   'WEB_FETCH_DNS_FAILED', 'WEB_FETCH_CONNECTION_INTERRUPTED', 'WEB_FETCH_NETWORK_ERROR',
 ])
 
-function canRecover(result: ToolExecutionResult, nativeTimedOut: boolean): boolean {
+// The HTTP provider returns HTML before DSH's model-facing Markdown renderer.
+// Only route high-confidence shells. An ordinary short answer is still useful.
+function shell(raw: string, html: boolean, truncated = false): boolean {
+  if (!raw.trim()) return true
+  if (raw.length > 512_000) return false
+  let text = raw
+  let mounted = false
+  let scripted = false
+  if (html) {
+    if (/captcha|access denied|verify you are human|just a moment|sign in to continue|too many requests|验证码|拒绝访问|请登录/i.test(raw)) return false
+    const visible: string[] = []
+    let chrome = ''
+    let skip = ''
+    for (const [token] of raw.matchAll(/<[^<>]*>|[^<>]+|[<>]/g)) {
+      const tag = /^<(\/?)([a-z0-9-]+)\b/i.exec(token)
+      if (skip) {
+        if (tag?.[1] && tag[2].toLowerCase() === skip) skip = ''
+        continue
+      }
+      if (!tag) { if (!chrome && !token.startsWith('<')) visible.push(token); continue }
+      if (tag[1]) {
+        if (chrome === tag[2].toLowerCase()) chrome = ''
+        continue
+      }
+      const name = tag[2].toLowerCase()
+      if (name === 'script') scripted = true
+      if (!chrome && ['nav', 'footer'].includes(name)) chrome = name
+      if (['script', 'style', 'title', 'template'].includes(name)) skip = name
+      if (/^(div|main|section)$/.test(name) && /\bid\s*=\s*["']?(?:root|app|__next|__nuxt)["'\s>]/i.test(token)) mounted = true
+    }
+    if (skip && !truncated) return false
+    if (truncated && !visible.some(line => line.trim())) return true
+    text = visible.join('\n').replace(/&nbsp;|&#160;/gi, ' ')
+  }
+  if (text.length > 2000 || /captcha|access denied|verify you are human|sign in to continue|too many requests|验证码|拒绝访问|请登录/i.test(text)) return false
+  const lines = text.split(/\r?\n/).map(x => x.trim()).filter(Boolean)
+  const rest = lines.filter(x => !/^(?:home|menu|products|about(?: us)?|contact(?: us)?|privacy(?: policy)?|terms|首页|导航|关于我们|(?:©|copyright)\s*.{0,80})$/i.test(x))
+  if (!rest.length) return mounted || (html && !lines.length && (scripted || /<nav\b/i.test(raw)))
+  return rest.every(x => /^(?:loading|正在加载|加载中|(?:please |you need to )?enable javascript(?: to (?:continue|run this app))?|javascript (?:is )?required|请启用javascript)[.…。! ]*$/i.test(x))
+}
+
+function decide(result: ToolExecutionResult, nativeTimedOut: boolean): Route | undefined {
   if (result.isError) {
     const code = result.error.info?.code
-    if (nativeTimedOut && (code === 'WEB_ABORTED' || code === 'ABORTED')) return true
-    if (code && networkFailures.has(code)) return true
+    if (nativeTimedOut && (code === 'WEB_ABORTED' || code === 'ABORTED')) return 'cascade'
+    if (code && networkFailures.has(code)) return 'cascade'
     // In DSH 0.3.0-rc.4 billing, credential and transport errors share a code.
     // Only positive matches for recoverable provider failures may trigger local I/O.
     return code === 'WEB_PROVIDER_ERROR' &&
-      /^(?:DeepSeek API error \(HTTP (?:404|408|5\d\d)\)|DeepSeek web request failed:|DeepSeek returned an (?:invalid|unprocessable) response body\b)/.test(result.error.message)
+      /^(?:DeepSeek API error \(HTTP (?:404|408|5\d\d)\)|DeepSeek web request failed:|DeepSeek returned an (?:invalid|unprocessable) response body\b)/.test(result.error.message) ? 'cascade' : undefined
   }
   const page = result.value
-  if (!page || typeof page !== 'object' || Array.isArray(page)) return false
+  if (!page || typeof page !== 'object' || Array.isArray(page)) return undefined
   const body = page.body
-  if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.content !== 'string') return false
-  if (typeof page.statusCode !== 'number') return false
-  if ([404, 408, 500, 502, 503, 504].includes(page.statusCode)) return true
-  if (page.statusCode !== 200) return false
-  const text = body.content.trim()
-  return !text || /^(?:loading(?:\.{3}|…)?|please enable javascript(?: to continue)?\.?)$/i.test(text)
+  if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.content !== 'string') return undefined
+  if (typeof page.statusCode !== 'number') return undefined
+  if ([404, 408, 500, 502, 503, 504].includes(page.statusCode)) return 'cascade'
+  if (page.statusCode !== 200) return undefined
+  if (body.kind !== 'html' && body.kind !== 'text') return
+  return shell(body.content, body.kind === 'html', page.truncated === true) ? 'browser' : undefined
 }
 
 // Use DSH's dispatch waterfall. Never re-enter ctx.web.fetch or replace provider settings.
@@ -57,11 +98,20 @@ export function wrap(local: Recover, nativeMs = 10_000) {
       exec.signal = upstream
     }
     const remaining = Math.floor(total - (performance.now() - started) - 100)
-    if (remaining < 500 || upstream.aborted || !canRecover(original, cutoff.signal.aborted)) return original
+    const route = decide(original, cutoff.signal.aborted)
+    if (remaining < 500 || upstream.aborted || !route) {
+      trace(upstream.aborted ? 'cancelled' : remaining < 500 ? 'budget' : 'pass', started)
+      return original
+    }
+    trace(route, started)
 
     try {
-      const recovered = await local(url, remaining, upstream)
-      if (!recovered || upstream.aborted) return original
+      const recovered = await local(url, remaining, upstream, route)
+      if (!recovered || upstream.aborted || shell(recovered.content, false)) {
+        trace('preserved', started)
+        return original
+      }
+      trace(recovered.reader, started)
       // DSH validates value and rebuilds its own untrusted-content envelope and card.
       return {
         isError: false, content: [],
@@ -80,5 +130,5 @@ export function wrap(local: Recover, nativeMs = 10_000) {
 export function apply(ctx: Context) {
   const python = interpreter()
   if (!python) throw new Error('Set WEBRESEARCH_PYTHON to the absolute Python executable with WebResearch installed.')
-  ctx.on('tools/execute', wrap((url, ms, signal) => recover(python, url, ms, signal)))
+  ctx.on('tools/execute', wrap((url, ms, signal, route) => recover(python, url, ms, signal, route)))
 }

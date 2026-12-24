@@ -88,3 +88,19 @@ def test_order(monkeypatch, tmp_path, first, second, expected):
 )
 def test_invalid_request(monkeypatch, data):
     assert invoke(monkeypatch, data) == {"ok": False}
+
+
+def test_direct_browser(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["worker.py", "--trace"])
+    monkeypatch.setattr(HttpsReader, "fetch", Mock(side_effect=AssertionError))
+    p2 = Mock(
+        return_value=Page("Rendered article", "text/plain", 200, extractor_version="native-dom-v1")
+    )
+    monkeypatch.setattr(NativeReader, "fetch", p2)
+    request = {"url": URL, "budgetMs": 9000, "route": "browser"}
+    reply = invoke(monkeypatch, json.dumps(request).encode())
+    assert reply["reader"] == "native-dom-v1"
+    assert capsys.readouterr().err.splitlines() == ["p2:start", "p2:received"]
+    request["route"] = "unknown"
+    assert invoke(monkeypatch, json.dumps(request).encode()) == {"ok": False}
+    assert p2.call_count == 1
