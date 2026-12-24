@@ -77,7 +77,7 @@ _HIDDEN = re.compile(
 _MAX_TEXT = 16384
 _MAX_WIDTH = 128
 _DATA_SOURCE = re.compile(
-    r"\b(?:fetch|for|XMLHttpRequest)\s*\(|\.(?:forEach|map|each|getJSON)\s*\("
+    r"\b(?:fetch|for|XMLHttpRequest|setTimeout|setInterval)\s*\(|\.(?:forEach|map|each|getJSON)\s*\("
 )
 _DOM_WRITE = re.compile(
     r"\.(?:append|appendChild|replaceChildren|insertAdjacentHTML|html)\s*\("

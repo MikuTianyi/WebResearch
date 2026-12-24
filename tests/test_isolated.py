@@ -10,9 +10,9 @@ import pytest
 from web_research import Archive, Goal, ReadRequest, ResearchError, Service
 from web_research.browser import isolated
 from web_research.browser._linux import command
-from web_research.browser.isolated import IsolatedReader, ScriptPin
+from web_research.browser.isolated import AdaptiveReader, FetchRecovery, IsolatedReader, ScriptPin
 from web_research.cli import main
-from web_research.models import Page
+from web_research.models import Candidate, Page
 from web_research.policy import Context
 from web_research.readers import HttpsReader, Response
 
@@ -120,6 +120,84 @@ def test_no_upgrade_when_static_visible(monkeypatch):
     monkeypatch.setattr(isolated, "_replay", lambda *_a, **_k: pytest.fail("launched"))
     page = Page("<p>Published in April</p>", origin_status=200)
     assert IsolatedReader(URL, GOAL, script=PIN)._select(page, Context()) is page
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "origin_403",
+        "origin_404",
+        "captcha",
+        "unknown",
+        "timeout",
+        "robots_denied",
+        "provider_429",
+        404,
+    ],
+)
+def test_recovery_requires_unambiguous_provider_signal(failure):
+    with pytest.raises(ResearchError, match="recovery_not_allowed"):
+        FetchRecovery(URL, GOAL, failure=failure)
+
+
+def test_recovery_still_obeys_origin(monkeypatch):
+    monkeypatch.setattr(HttpsReader, "fetch", lambda *a, **k: Page(reason="restricted"))
+    fake_worker(monkeypatch, b"")
+    result = Service(reader=FetchRecovery(URL, GOAL, failure="provider_504")).read(
+        ReadRequest("task", "row", URL, GOAL)
+    )
+    assert result.stop_reason == "restricted" and result.usage["browser_navigations"] == 0
+    assert "provider_504" in [e["reason"] for e in result.attempts]
+
+
+def test_recovery_does_not_multiply_attempts(monkeypatch):
+    seen = []
+
+    def peer(url, **kw):
+        seen.append(url)
+        return Response(404 if url.endswith("robots.txt") else 503)
+
+    monkeypatch.setattr(HttpsReader, "__init__", lambda self: setattr(self, "transport", peer))
+    report = Service(reader=FetchRecovery(URL, GOAL, failure="provider_404")).read_url(
+        URL, goal=GOAL
+    )
+    assert report.usage["fetch_attempts"] == seen.count(URL) == 1
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_search_browser_budget_and_following_static(monkeypatch, failed):
+    class Search:
+        def discover(self, q, **kwargs):
+            return tuple(
+                Candidate("c" + str(i), URL + str(i), "Published", "test", i) for i in range(1, 5)
+            )
+
+    def fetch(self, url, *, context):
+        if url.endswith("4"):
+            return Page("<p>Published in July</p>", origin_status=200)
+        return Page(
+            "<script>setTimeout(()=>document.body.textContent='Published',100)</script>",
+            origin_status=200,
+        )
+
+    monkeypatch.setattr(HttpsReader, "fetch", fetch)
+    fake_worker(monkeypatch, b"!" if failed else reply())
+    service = Service(provider=Search(), reader=AdaptiveReader())
+    report = service.research("published")
+    assert len(report.usage["browser_runs"]) == 2
+    assert report.usage["browser_navigations"] == (None if failed else 2)
+    assert report.sources[2]["stop_reason"] == "dynamic_gap"
+    assert report.sources[3]["stop_reason"] == "ready"
+    assert any(ref["quote"] == "Published in July" for f in report.findings for ref in f["refs"])
+
+
+def test_search_cli_uses_only_explicit_templates(tmp_path):
+    out = tmp_path / "invalid"
+    assert (
+        main(["search", "question", "--provider", "brave", "--recipe", "films", "--out", str(out)])
+        == 1
+    )
+    assert not out.exists()
 
 
 @pytest.mark.parametrize(

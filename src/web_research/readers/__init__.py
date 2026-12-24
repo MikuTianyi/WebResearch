@@ -167,6 +167,7 @@ class HttpsReader:
 
     _types = _TYPES
     _body_limit = MAX_BODY
+    _retry_transient = True
 
     def __init__(self, transport=None):
         self.transport = transport
@@ -239,7 +240,7 @@ class HttpsReader:
                 # Conservatively postpone until a new investigation.
                 blocked[origin] = page.reason
                 return page
-            if attempt or context.remaining() <= 0.25:
+            if not self._retry_transient or attempt or context.remaining() <= 0.25:
                 return page
             context.wait(0.25)
         return page

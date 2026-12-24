@@ -279,8 +279,6 @@ def observe(source, asset, plan):
                 for step in plan["steps"]:
                     document = _step(page, document, step)
                     result["actions"] += int(step[0] != "wait")
-            else:
-                page.wait_for_timeout(300)
             # A CSP-blocked iframe can leave an inert frame entry. Observe only
             # the authorized main document, never follow or inspect subframes.
             if page.url != document or result["attempts"] != 1:
@@ -290,18 +288,34 @@ def observe(source, asset, plan):
             world = session.send(
                 "Page.createIsolatedWorld", {"frameId": frame, "worldName": "extract"}
             )
-            value = session.send(
-                "Runtime.evaluate",
-                {
-                    "expression": _OBSERVE,
-                    "contextId": world["executionContextId"],
-                    "returnByValue": True,
-                    "timeout": 1600,
-                },
-            )
-            if "exceptionDetails" in value or page.url != document:
-                raise ValueError
-            result["blocks"], result["omitted"] = value["result"]["value"]
+            previous = None
+            for _ in range(7):
+                value = session.send(
+                    "Runtime.evaluate",
+                    {
+                        "expression": _OBSERVE,
+                        "contextId": world["executionContextId"],
+                        "returnByValue": True,
+                        "timeout": 1600,
+                    },
+                )
+                if "exceptionDetails" in value or page.url != document:
+                    raise ValueError
+                blocks, omitted = value["result"]["value"]
+                if plan or (
+                    blocks == previous
+                    and any(
+                        b[0] != "title"
+                        and b[1].lower().rstrip("….") not in ("loading", "加载中", "読み込み中")
+                        for b in blocks
+                    )
+                ):
+                    break
+                previous = blocks
+                page.wait_for_timeout(300)
+            else:
+                omitted = True
+            result["blocks"], result["omitted"] = blocks, omitted
             if plan:
                 # Some reviewed regions contain a heading as the entire answer.
                 region = page.locator(plan["steps"][-1][3]).nth(plan["steps"][-1][4] - 1)

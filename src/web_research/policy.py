@@ -34,7 +34,11 @@ class Ledger:
         )
         for event in self.events:
             if event["route"] in {"fixture_browser", "isolated_browser"}:
-                usage["browser_navigations"] = event.get("navigations")
+                count = event.get("navigations")
+                previous = usage["browser_navigations"]
+                usage["browser_navigations"] = (
+                    previous + count if count is not None and previous is not None else None
+                )
                 usage["browser"] = {
                     key: event.get(key)
                     for key in (
@@ -50,14 +54,16 @@ class Ledger:
                         "script",
                     )
                 }
+                usage.setdefault("browser_runs", []).append(usage["browser"])
         return usage
 
 
 class Context:
-    def __init__(self, ledger=None, url=""):
+    def __init__(self, ledger=None, url="", *, goal=None):
         self.ledger = ledger or Ledger()
         self.state = self.ledger.state
         self.url = url
+        self.goal = goal
         limits = self.ledger.limits
         self.deadline = self.ledger.start + limits.deadline_ms / 1000
         if url:
@@ -105,8 +111,21 @@ class Context:
         """Offline fixture workers have a single-use budget and no network dispatch."""
         return self._start_browser("fixture_browser")
 
-    def start_isolated_browser(self):
-        return self._start_browser("isolated_browser")
+    def start_isolated_browser(self, *, batch=False):
+        if not batch:
+            return self._start_browser("isolated_browser")
+        self.check()
+        attempts = [
+            e for e in self.ledger.events if e["route"] in ("fixture_browser", "isolated_browser")
+        ]
+        if (
+            len(attempts) >= 2
+            or any(e["route"] == "fixture_browser" for e in attempts)
+            or self.url in self.state.get("rendered_urls", set())
+        ):
+            raise ResearchError("browser_budget")
+        self.state.setdefault("rendered_urls", set()).add(self.url)
+        return self._event("isolated_browser", "dispatched")
 
     def _start_browser(self, route):
         self.check()

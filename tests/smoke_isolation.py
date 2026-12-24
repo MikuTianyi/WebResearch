@@ -39,7 +39,7 @@ def main():
             "File canary, process and namespace checks, IPv4/IPv6 and DOM OK", metrics, flush=True
         )
         second, _ = _replay("""<p id="result"></p><script>
-            document.querySelector('#result').textContent=localStorage.getItem('probe')||'new-session';
+            setTimeout(()=>document.querySelector('#result').textContent=localStorage.getItem('probe')||'new-session',650);
             </script>""")
         assert "new-session" in second.text and "prior-session" not in second.text
         for sock in addresses:

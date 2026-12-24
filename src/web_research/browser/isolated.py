@@ -198,6 +198,8 @@ class ScriptPin:
 class IsolatedReader:
     """One explicit URL + open question. No implicit public browser in Service defaults."""
 
+    _retry_transient = True
+
     def __init__(self, url, goal, *, strategy="auto", script=None, recipe=None):
         self.url = validate_url(url)
         if (
@@ -225,10 +227,12 @@ class IsolatedReader:
         if self.used or self.url != validate_url(url):
             raise ResearchError("browser_disabled")
         self.used = True
-        original = HttpsReader().fetch(url, context=context)
+        host = HttpsReader()
+        host._retry_transient = self._retry_transient
+        original = host.fetch(url, context=context)
         return self._select(original, context)
 
-    def _select(self, original, context, *, cached_script=None):
+    def _select(self, original, context, *, cached_script=None, batch=False):
         if (
             original.reason
             or original.origin_status != 200
@@ -262,7 +266,13 @@ class IsolatedReader:
                 context.note(exc.reason)
                 return original
         broker = Broker(self.recipe, context) if self.recipe else None
-        seq = context.start_isolated_browser()
+        try:
+            seq = context.start_isolated_browser(batch=batch)
+        except ResearchError as exc:
+            if exc.reason != "browser_budget":
+                raise
+            context.note("browser_budget")
+            return original
         try:
             page, metrics = _replay(
                 original.text, min(20, context.remaining()), asset=asset, broker=broker
@@ -284,6 +294,14 @@ class IsolatedReader:
             actions=metrics["actions"],
         )
         context.check()
+        if self.strategy == "auto" and after.stop_reason not in {"auth_required", "restricted"}:
+            visible = {b.text for b in after.blocks if b.visibility == "visible"}
+            if any(
+                o.basis == "excerpt" and not any(o.quote in t for t in visible)
+                for o in before.observations
+            ):
+                context.note("static_evidence_preserved")
+                return original
         if (
             self.strategy == "auto"
             and after.stop_reason
@@ -293,3 +311,40 @@ class IsolatedReader:
             context.note("empty_render")
             return original
         return page
+
+
+class AdaptiveReader:
+    """Opt-in for multi-URL tasks. The caller, never a candidate, selects recipes."""
+
+    def __init__(self, *, recipes=()):
+        self.recipes = {}
+        for item in recipes:
+            if not isinstance(item, Recipe) or item.document in self.recipes:
+                raise ResearchError("invalid_recipe")
+            item.wire(item.document)
+            self.recipes[item.document] = item
+
+    def fetch(self, url, *, context):
+        url = validate_url(url)
+        original = HttpsReader().fetch(url, context=context)
+        goal = context.goal
+        if not goal or goal.required or goal.profile != "generic":
+            return original
+        reader = IsolatedReader(url, goal, recipe=self.recipes.get(url))
+        return reader._select(original, context, batch=True)
+
+
+class FetchRecovery(IsolatedReader):
+    """Only for classified provider failures, never an origin denial or ambiguous error."""
+
+    _retry_transient = False
+
+    def __init__(self, url, goal, *, failure, recipe=None):
+        if failure not in ("provider_404", "provider_504", "provider_empty", "provider_incomplete"):
+            raise ResearchError("recovery_not_allowed")
+        super().__init__(url, goal, recipe=recipe)
+        self.failure = failure
+
+    def fetch(self, url, *, context):
+        context.note(self.failure)
+        return super().fetch(url, context=context)

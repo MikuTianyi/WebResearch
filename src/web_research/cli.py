@@ -46,6 +46,12 @@ def parser():
             sub.add_argument("question")
             sub.add_argument("--provider", choices=["brave"], required=True)
             sub.add_argument("--locale", default="en-US")
+            sub.add_argument(
+                "--isolated", choices=("auto",), help="Opt in to at most two isolated reads"
+            )
+            sub.add_argument(
+                "--recipe", action="append", default=[], help="Enable an exact reviewed template"
+            )
         elif name == "read":
             sub.add_argument("url")
             sub.add_argument("--query", default="", help="Rank excerpts for this question")
@@ -88,6 +94,17 @@ def _run(args):
             reader = IsolatedReader(
                 args.url, goal, strategy=args.isolated, script=pin, recipe=recipe
             )
+    elif args.cmd == "search":
+        reader = HttpsReader()
+        if args.recipe and not args.isolated:
+            raise ResearchError("invalid_recipe")
+        if args.isolated:
+            from .browser.isolated import AdaptiveReader
+            from .browser.recipes import RECIPES
+
+            if any(name not in RECIPES for name in args.recipe):
+                raise ResearchError("invalid_recipe")
+            reader = AdaptiveReader(recipes=[RECIPES[name] for name in args.recipe])
     elif args.cmd == "import-snapshot":
         data = read_local(args.file)
         if args.file.suffix.lower() not in (".txt", ".html", ".htm"):
@@ -97,7 +114,7 @@ def _run(args):
         service, question, goal = demo(args.case)
         report = service.research(question, goal=goal)
     elif args.cmd == "search":
-        service = Service(provider=BraveProvider(), reader=HttpsReader())
+        service = Service(provider=BraveProvider(), reader=reader)
         report = service.research(args.question, options=Options(locale=args.locale))
     elif args.cmd == "read":
         service = Service(reader=reader)

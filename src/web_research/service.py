@@ -138,7 +138,7 @@ class Service:
             Context(ledger).note("request_reused")
             return result
         ledger.limits = ledger.limits.tighten(req.limits)
-        ctx = Context(ledger, url)
+        ctx = Context(ledger, url, goal=req.goal)
         start = len(ledger.events)
         task.requests[req.request_id] = (req, None)
         snap = None
