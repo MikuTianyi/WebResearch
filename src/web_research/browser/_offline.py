@@ -44,12 +44,17 @@ _OBSERVE = r"""
  }
  if(document.title)add('title',[document.title]);
  const seen = new Set();
+ const layouts = new Set();
+ for(const table of document.querySelectorAll('table table')){
+    const row=table.closest('tr');
+    if(row)layouts.add(row);
+ }
  const walk=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
  while(walk.nextNode()){
     const n=walk.currentNode, e=n.parentElement;
     if(!shown(e))continue;
     const row=e.closest('tr');
-    if(row){
+    if(row && !layouts.has(row)){
        if(seen.has(row))continue;
        flush();seen.add(row);
        const cells=Array.from(row.cells);
@@ -58,7 +63,7 @@ _OBSERVE = r"""
             &&!c.querySelector('[hidden],[aria-hidden="true"]')?c.innerText.trim():''));
        continue;
     }
-    const b=e.closest('p,li,blockquote,pre,dt,dd,h1,h2,h3,h4,h5,h6,div,section,main,article,body');
+    const b=e.closest('p,li,blockquote,pre,dt,dd,h1,h2,h3,h4,h5,h6,div,section,main,article,td,th,body');
     if(b!==active)flush();
     active=b;
     parts.push(n.nodeValue);

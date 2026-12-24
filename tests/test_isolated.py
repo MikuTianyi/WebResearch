@@ -98,6 +98,17 @@ def test_omitted_render_blocks_preserve_remaining_evidence(monkeypatch):
     assert result.observations[0].quote == "Published in June"
 
 
+def test_recover_unreadable_layout_only(monkeypatch):
+    page = Page("<table><tr><td><table><tr><td>Published</td></tr></table>", origin_status=200)
+    fake_worker(monkeypatch, reply())
+    reader = IsolatedReader(URL, GOAL)
+    assert reader._select(page, Context()).extractor_version == "isolated-dom-v1"
+    empty = Page("<html></html>", origin_status=200)
+    assert reader._select(empty, Context()) is empty
+    fake_worker(monkeypatch, reply(blocks=[["title", "Nothing"]]))
+    assert reader._select(page, Context()) is page
+
+
 def test_no_upgrade_when_static_visible(monkeypatch):
     monkeypatch.setattr(isolated, "_replay", lambda *_a, **_k: pytest.fail("launched"))
     page = Page("<p>Published in April</p>", origin_status=200)

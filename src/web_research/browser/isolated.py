@@ -189,7 +189,10 @@ class IsolatedReader:
         before = extract(original.text, self.goal, Profile())
         if before.stop_reason in {"auth_required", "restricted"}:
             return original
-        if self.strategy == "auto" and before.stop_reason != "dynamic_gap":
+        # Layout tables can stop the static parser before it reaches any prose.
+        # Reconstruct only visible text, never infer a cross-table field mapping.
+        layout_gap = before.stop_reason == "shell" and "nested_table" in before.omitted
+        if self.strategy == "auto" and not layout_gap and before.stop_reason != "dynamic_gap":
             return original
         context.check()
         asset = None
@@ -210,6 +213,7 @@ class IsolatedReader:
             context.finish(seq, reason=exc.reason)
             context.note("static_fallback")
             return original
+        after = extract(page.text, self.goal, Profile())
         context.finish(seq, reason="rendered")
         context.ledger.events[seq - 1].update(
             navigations=1,
@@ -220,4 +224,12 @@ class IsolatedReader:
             script=metrics["script"],
         )
         context.check()
+        if (
+            self.strategy == "auto"
+            and after.stop_reason
+            and after.stop_reason not in {"auth_required", "restricted"}
+            and not any(b.visibility == "visible" for b in after.blocks)
+        ):
+            context.note("empty_render")
+            return original
         return page
