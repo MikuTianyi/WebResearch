@@ -42,3 +42,8 @@ runs/
 *.log
 *.har
 *.private.md
+
+# DSH plugin development
+node_modules/
+/plugins/dsh/lib/
+/plugins/dsh/*.tgz
