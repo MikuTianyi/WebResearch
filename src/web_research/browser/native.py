@@ -50,13 +50,32 @@ def _page(data):
         }.get(data.get("stop"), "browser_error")
         return Page(reason=reason, origin_status=status)
     text = data["text"]
+    title = data.get("title", "")
+    if not isinstance(title, str) or len(title) > 1024:
+        raise ValueError
     if not isinstance(text, str) or not text.strip() or len(text.encode()) > MAX_BYTES:
+        raise ValueError
+    outline = data.get("outline", [])
+    if (
+        not isinstance(outline, list)
+        or len(outline) > 2048
+        or any(
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or type(pair[0]) is not int
+            or not 0 <= pair[0] < 360000
+            or pair[1] not in ("li", "h1", "h2", "h3", "h4", "h5", "h6")
+            for pair in outline
+        )
+    ):
         raise ValueError
     return Page(
         text,
         "text/plain",
         200,
         extractor_version="native-dom-v1",
+        title=title,
+        outline=tuple((i, tag) for i, tag in outline),
         render_omitted=len(text) >= 360000 or data.get("loading") is True,
     )
 

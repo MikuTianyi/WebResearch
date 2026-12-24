@@ -99,6 +99,24 @@ class Page:
     extractor_version: str = "static-v1"
     render_omitted: bool = False
     policy_only: bool = False
+    title: str = ""
+    outline: tuple[tuple[int, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    task_id: str
+    url: str
+    title: str
+    content: str
+    reader: str
+    status: str
+    stop_reason: str
+    usage: dict
+
+    def payload(self):
+        """Fetch-compatible body, without local accounting metadata."""
+        return {"title": self.title, "content": self.content}
 
 
 @dataclass(frozen=True)

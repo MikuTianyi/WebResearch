@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from .browser.native import NativeReader
 from .evidence import filtered, verified
 from .extraction import extract
+from .extraction.body import format_page
 from .models import Goal, Page, Profile, ResearchError
 from .readers import HttpsReader, validate_url
 
@@ -44,17 +45,22 @@ def assess(page, goal, profile):
 class CascadeReader:
     """First adequate result wins. Preserve a partial result if later attempts fail."""
 
-    def __init__(self, fetch, *, p1=None, p2=None, evaluate=assess):
+    def __init__(self, fetch=None, *, p1=None, p2=None, evaluate=assess):
         if p1 is None:
             p1 = HttpsReader(retry_transient=False)
-        self.stages = (
-            ("fetch", fetch),
+        self.stages = ((("fetch", fetch),) if fetch is not None else ()) + (
             ("p1", p1),
             ("p2", p2 if p2 is not None else NativeReader()),
         )
         self.evaluate = evaluate
 
     def fetch(self, url, *, context):
+        return self._run(url, context, full=False)
+
+    def fetch_body(self, url, *, context):
+        return self._run(url, context, full=True)
+
+    def _run(self, url, context, *, full):
         target = validate_url(url).partition("#")[0]
         origin = "https://" + urlsplit(target).netloc
         paused = context.state.setdefault("blocked_origins", {})
@@ -78,12 +84,17 @@ class CascadeReader:
             except OSError:
                 page = Page(reason="transport_error")
             context.check()
+            if full:
+                page = format_page(page)
+                context.check()
             # The optional evaluator only interprets documents, never transport failures.
             if page.reason:
                 reason = page.reason
                 if page.policy_only and reason != "rate_limited":
                     reason = "policy_" + reason
                 result = Assessment(reason)
+            elif full:
+                result = Assessment("truncated" if page.render_omitted else "", len(page.text))
             else:
                 result = self.evaluate(page, goal, profile)
             context.note(name + "_" + (result.reason or "accepted"))

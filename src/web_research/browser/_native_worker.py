@@ -260,6 +260,23 @@ def visit(browser, url, record):
     if stopped:
         return "resource_refused"
     record["text"] = v
+    record["title"] = evaluate("document.title.slice(0, 1024)")
+    # Only label unique visible lines. The original text remains available to search.
+    record["outline"] = evaluate("""(() => {
+        const index = new Map(), out = [];
+        document.body.innerText.slice(0,360000).split('\\n').forEach((s,i) => {
+            const key = s.trim();
+            index.set(key, index.has(key) ? -1 : i);
+        });
+        const elements = document.querySelectorAll('h1,h2,h3,h4,h5,h6,li');
+        for (let i=0; i<Math.min(elements.length,2048); i++) {
+            const e=elements[i];
+            if (!e.checkVisibility() || e.childElementCount > 8) continue;
+            const at=index.get(e.innerText.trim());
+            if (at>=0) out.push([at, e.localName]);
+        }
+        return out;
+    })()""")
     record["loading"] = not evaluate("document.readyState !== 'loading'")
     record["wait_ms"] = round(1000 * (time.monotonic() - started))
     record["charset"] = evaluate("document.characterSet")

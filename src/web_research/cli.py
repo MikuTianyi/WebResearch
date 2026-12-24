@@ -29,6 +29,7 @@ def parser():
     for name, help_text in (
         ("demo", "Use synthetic examples offline"),
         ("read", "Read one public HTTPS URL"),
+        ("fetch", "Return a title and Markdown body for one public URL"),
         ("search", "Search with an explicitly configured provider"),
         ("import-snapshot", "Read a local UTF-8 HTML or text file offline"),
         ("recall", "Read an archived block offline"),
@@ -40,7 +41,7 @@ def parser():
             sub.add_argument("--block", required=True)
             continue
         sub.add_argument("--out", type=Path, required=True, help="New private directory")
-        if name in {"read", "search"}:
+        if name in {"read", "search", "fetch"}:
             sub.add_argument(
                 "--fetch-first",
                 choices=("deepseek",),
@@ -59,8 +60,25 @@ def parser():
             sub.add_argument(
                 "--recipe", action="append", default=[], help="Enable an exact reviewed template"
             )
+        elif name == "fetch":
+            sub.add_argument("url")
+            sub.set_defaults(
+                cmd="read",
+                mode="fetch",
+                query="",
+                isolated=None,
+                recipe=None,
+                script_url=None,
+                script_sha256=None,
+            )
         elif name == "read":
             sub.add_argument("url")
+            sub.add_argument(
+                "--mode",
+                choices=("fetch", "search"),
+                default="search",
+                help="Markdown body or ranked keyword excerpts (default)",
+            )
             sub.add_argument("--query", default="", help="Rank excerpts for this question")
             sub.add_argument(
                 "--isolated",
@@ -92,6 +110,8 @@ def _run(args):
             raise ResearchError("invalid_arguments")
     if args.cmd == "read":
         validate_url(args.url)
+        if args.mode == "fetch" and (args.query or args.isolated or args.recipe):
+            raise ResearchError("invalid_arguments")
         goal = Goal(query=args.query)
         reader = HttpsReader()
         if args.script_url is not None or args.script_sha256 is not None:
@@ -136,6 +156,10 @@ def _run(args):
             else None
         )
         reader = CascadeReader(DeepSeekFetch(key=key))
+    elif args.cmd == "read" and args.mode == "fetch":
+        from .cascade import CascadeReader
+
+        reader = CascadeReader()
     reserve(args.out)
     if args.cmd == "demo":
         service, question, goal = demo(args.case)
@@ -145,13 +169,13 @@ def _run(args):
         report = service.research(args.question, options=Options(locale=args.locale))
     elif args.cmd == "read":
         service = Service(reader=reader)
-        report = service.read_url(args.url, goal=goal)
+        report = service.read_url(args.url, goal=goal, mode=args.mode)
     else:
         service = Service()
         mime = "text/plain" if args.file.suffix.lower() == ".txt" else "text/html"
         report = service.import_snapshot(data, content_type=mime)
     result = service.save(report, args.out, reserved=True)
-    sys.stdout.write(encode(result))
+    sys.stdout.write(encode(report.payload() if getattr(args, "mode", None) == "fetch" else result))
     if report.status != "complete":
         hint = " (set BRAVE_SEARCH_API_KEY)" if report.stop_reason == "missing_key" else ""
         print(report.stop_reason + hint, file=sys.stderr)

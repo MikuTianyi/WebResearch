@@ -29,10 +29,10 @@ class DeepSeekFetch:
             public_query(unquote(target))
         except ResearchError:
             return Page(reason="provider_private_url")
-        content = ""
+        content = title = ""
 
         def classify(response):
-            nonlocal content
+            nonlocal content, title
             if response.status in (401, 402, 403, 429):
                 context.state["fetch_paused"] = True
             if response.status != 200:
@@ -56,6 +56,9 @@ class DeepSeekFetch:
                     return "provider_malformed"
                 if not text.strip():
                     return "provider_empty"
+                title = data.get("title") or ""
+                if not isinstance(title, str) or self._key in title or len(title.encode()) > 8192:
+                    return "provider_malformed"
                 content = text
             except (ValueError, RecursionError):
                 return "provider_malformed"
@@ -78,4 +81,4 @@ class DeepSeekFetch:
             reason = "provider_error"
         if reason:
             return Page(reason=reason)
-        return Page(content, "text/plain", extractor_version="deepseek-fetch-v1")
+        return Page(content, "text/plain", extractor_version="deepseek-fetch-v1", title=title)

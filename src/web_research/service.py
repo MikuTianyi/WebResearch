@@ -9,8 +9,10 @@ from uuid import uuid4
 from .discovery import rank_candidates
 from .evidence import filtered, group, public_query, public_url, verified
 from .extraction import extract
+from .extraction.body import format_page
 from .models import (
     MAX_BYTES,
+    FetchResult,
     Goal,
     Limits,
     Options,
@@ -35,7 +37,7 @@ class _Task:
     requests: dict = field(default_factory=dict)
     cache: dict = field(default_factory=dict)
     snapshots: dict = field(default_factory=dict)
-    report: Report | None = None
+    report: Report | FetchResult | None = None
 
 
 class Service:
@@ -385,7 +387,55 @@ class Service:
             task_id, goal, results, candidates=candidates, error=error, minimum=options.min_sources
         )
 
-    def read_url(self, url, *, goal=Goal(), task_id=None):
+    def fetch_url(self, url, *, task_id=None):
+        """Read one whole document. No query, ranking, or excerpt retention limits."""
+        target = validate_url(url)
+        task_id = task_id or uuid4().hex
+        identifier(task_id)
+        task = self._task(task_id, self.limits, new=True)
+        ctx = Context(task.ledger, target, goal=Goal(), profile=Profile())
+        try:
+            ctx.check()
+            if not self.limits.urls:
+                raise ResearchError("url_budget")
+            if self.reader is None:
+                raise ResearchError("reader_disabled")
+            fetch_body = getattr(self.reader, "fetch_body", None)
+            if fetch_body is None:
+                page = format_page(self.reader.fetch(target, context=ctx))
+            else:
+                page = fetch_body(target, context=ctx)
+            ctx.check()
+        except ResearchError as exc:
+            page = Page(reason=exc.reason)
+        except KeyboardInterrupt:
+            task.ledger.cancelled.set()
+            page = Page(reason="cancelled")
+        except (ValueError, RecursionError, OverflowError):
+            page = Page(reason="invalid_content")
+        reason = page.reason or ("truncated" if page.render_omitted else "fetched")
+        if page.reason:
+            status = "cancelled" if reason == "cancelled" else "failed"
+        else:
+            status = "partial" if page.render_omitted else "complete"
+        ctx.note(reason)
+        task.report = FetchResult(
+            task_id,
+            public_url(target),
+            page.title if not page.reason else "",
+            page.text if not page.reason else "",
+            page.extractor_version if not page.reason else "",
+            status,
+            reason,
+            task.ledger.usage(),
+        )
+        return task.report
+
+    def read_url(self, url, *, goal=Goal(), task_id=None, mode="search"):
+        if mode == "fetch":
+            return self.fetch_url(url, task_id=task_id)
+        if mode != "search":
+            raise ResearchError("invalid_mode")
         request = ReadRequest(task_id or uuid4().hex, "read-1", url, goal)
         if request.task_id in self._tasks:
             raise ResearchError("task_id_reused")

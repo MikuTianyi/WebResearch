@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .localio import read_local, reserve, verify_owner
-from .models import ResearchError, identifier
+from .models import FetchResult, ResearchError, identifier
 from .report import markdown
 
 _MAX_ARCHIVE = 32 * 1024 * 1024
@@ -60,6 +60,13 @@ class Archive:
         verify_owner(path)
         if any(path.iterdir()):
             raise ResearchError("output_exists")
+        if isinstance(report, FetchResult):
+            result = asdict(report)
+            if report.content:
+                _write(path / "content.md", report.content)
+            _write(path / "events.jsonl", "".join(map(encode, events)))
+            _write(path / "result.json", encode(result))
+            return result
         refs = {}
         items = list(report.findings) + list(report.leads)
         for conflict in report.conflicts:

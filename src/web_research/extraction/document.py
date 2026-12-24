@@ -177,8 +177,9 @@ class _Table:
 
 
 class Document(HTMLParser):
-    def __init__(self):
+    def __init__(self, *, full=False):
         super().__init__(convert_charrefs=True)
+        self.full = full
         self.blocks = []
         self.inherited = {}
         self.omitted = set()
@@ -205,13 +206,14 @@ class Document(HTMLParser):
         return bool(self.stack and self.stack[-1][2])
 
     def add(self, kind, text, locator, visibility="visible", **kwargs):
-        text = text.strip()
-        if not text:
+        if not self.full or not kind.startswith("table_"):
+            text = text.strip()
+        if not text.strip():
             return
         if len(text) > _MAX_TEXT:
             self.omitted.add("large_block")
             return
-        headings = tuple(self.headings.values())
+        headings = () if self.full else tuple(self.headings.values())
         self._retained += len(text) + len(locator) + sum(map(len, headings))
         self._retained += sum(len(s) for values in kwargs.values() for s in values)
         if len(self.blocks) >= 4096 or self._retained > 2 * 1024 * 1024:
@@ -235,6 +237,8 @@ class Document(HTMLParser):
         if not text:
             return
         if self.tag in _HEADING | {"title"} and not self.hidden:
+            if self.full:
+                self.add(self.tag, text, self.tag)
             level = 0 if self.tag == "title" else int(self.tag[-1])
             self.headings = {k: v for k, v in self.headings.items() if k < level}
             if len(text) <= 512:
@@ -243,6 +247,8 @@ class Document(HTMLParser):
                 self.omitted.add("large_heading")
         elif self.tag == "caption" and self.table and not self.hidden:
             self.table.caption = text[:256]
+            if self.full:
+                self.add("caption", text, "caption")
         else:
             self.add(
                 "paragraph",
@@ -355,6 +361,8 @@ class Document(HTMLParser):
             self.parts.append(data)
 
     def _jsonld(self, text):
+        if self.full:
+            return
         self.json_index += 1
         if len(text.encode("utf-8")) > 512 * 1024:
             self.omitted.add("large_jsonld")
