@@ -277,3 +277,34 @@ test('HTML rendering cap triggers P1 even when upstream omitted the truncation f
   await plugin.wrap(async (_, ms, signal, route) => { selected = route })(execution(), async () => original)
   assert.equal(selected, 'cascade')
 })
+
+test('cut HTML attributes and comments never contribute hidden vocabulary to acceptance', async () => {
+  const hidden = Array.from({length: 80}, (_, i) => 'field' + i).join(' ')
+  const candidate = {...body, content: 'Annual orchard census ' + 'fruit harvested '.repeat(30)}
+  for (const markup of [
+    '<chart data-values="[{&quot;key&quot;: ' + hidden,
+    "<chart data-label='x > y " + hidden + "'></chart>",
+    '<!-- note > ' + hidden + ' -->',
+    '<script>if (a<b) { /* ' + hidden + ' */ }</script>',
+  ]) {
+    const original = page(200, '<main>Annual orchard census</main>' + markup)
+    original.value.body.kind = 'html'
+    original.value.truncated = true
+    const routes = []
+    const result = await plugin.wrap(async (_, ms, signal, route) => {
+      routes.push(route)
+      return candidate
+    })(execution(), async () => original)
+    assert.deepEqual(routes, ['cascade'])
+    assert.equal(result.value.body.content, candidate.content)
+  }
+})
+
+test('visible words still count after a quoted delimiter in a tag', async () => {
+  const original = page(200, '<main title="x > y">Original evidence about rivers and deltas</main>')
+  original.value.body.kind = 'html'
+  original.value.truncated = true
+  const result = await plugin.wrap(async () => ({...body, content: 'Unrelated '.repeat(60)}))(
+    execution(), async () => original)
+  assert.equal(result, original)
+})

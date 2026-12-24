@@ -12,6 +12,51 @@ const networkFailures = new Set([
   'WEB_FETCH_DNS_FAILED', 'WEB_FETCH_CONNECTION_INTERRUPTED', 'WEB_FETCH_NETWORK_ERROR',
 ])
 
+// A provider may stop mid-attribute. Never score the unfinished tag's
+// remaining JSON, URLs or script source as visible words. Scan once and
+// respect quoted '>' characters without constructing a DOM in the host.
+function* htmlTokens(raw: string) {
+  let pos = 0
+  while (pos < raw.length) {
+    const start = raw.indexOf('<', pos)
+    if (start < 0) {
+      yield raw.slice(pos)
+      return
+    }
+    if (start > pos) yield raw.slice(pos, start)
+    if (raw.startsWith('<!--', start)) {
+      const end = raw.indexOf('-->', start + 4)
+      if (end < 0) return
+      pos = end + 3
+      continue
+    }
+    if (!/[a-z!?/]/i.test(raw[start + 1] ?? '')) {
+      pos = start + 1
+      continue
+    }
+    let quote = ''
+    pos = start + 1
+    while (pos < raw.length) {
+      const ch = raw[pos++]
+      if (quote) {
+        if (ch === quote) quote = ''
+      } else if (ch === '"' || ch === "'") quote = ch
+      else if (ch === '>') {
+        const tag = raw.slice(start, pos)
+        yield tag
+        const hidden = /^<(script|style|title|template)\b/i.exec(tag)
+        if (hidden) {
+          const close = new RegExp('</' + hidden[1] + '\\s*>', 'ig')
+          close.lastIndex = pos
+          if (!close.exec(raw)) return
+          pos = close.lastIndex
+        }
+        break
+      }
+    }
+  }
+}
+
 // The HTTP provider returns HTML before DSH's model-facing Markdown renderer.
 // Only route high-confidence shells. An ordinary short answer is still useful.
 function shell(raw: string, html: boolean, truncated = false, sample?: { text: string }): boolean | 'restricted' {
@@ -24,13 +69,8 @@ function shell(raw: string, html: boolean, truncated = false, sample?: { text: s
     if (/<title\b[^>]*>\s*(?:captcha|access denied|verify you are human|just a moment|sign in to continue|too many requests|验证码|拒绝访问|请登录)/i.test(raw)) return 'restricted'
     const visible: string[] = []
     let chrome = ''
-    let skip = ''
-    for (const [token] of raw.matchAll(/<[^<>]*>|[^<>]+|[<>]/g)) {
+    for (const token of htmlTokens(raw)) {
       const tag = /^<(\/?)([a-z0-9-]+)\b/i.exec(token)
-      if (skip) {
-        if (tag?.[1] && tag[2].toLowerCase() === skip) skip = ''
-        continue
-      }
       if (!tag) { if (!chrome && !token.startsWith('<')) visible.push(token); continue }
       if (tag[1]) {
         if (chrome === tag[2].toLowerCase()) chrome = ''
@@ -39,10 +79,8 @@ function shell(raw: string, html: boolean, truncated = false, sample?: { text: s
       const name = tag[2].toLowerCase()
       if (name === 'script') scripted = true
       if (!chrome && ['nav', 'footer'].includes(name)) chrome = name
-      if (['script', 'style', 'title', 'template'].includes(name)) skip = name
       if (/^(div|main|section)$/.test(name) && /\bid\s*=\s*["']?(?:root|app|__next|__nuxt)["'\s>]/i.test(token)) mounted = true
     }
-    if (skip && !truncated) return false
     if ((truncated || /<title\b/i.test(raw)) && !visible.some(line => line.trim())) return true
     text = visible.join('\n').replace(/&nbsp;|&#160;/gi, ' ')
   }
@@ -86,17 +124,24 @@ function decide(result: ToolExecutionResult, nativeTimedOut: boolean, sample: { 
 
 // Require a complete, materially longer candidate with overlapping vocabulary.
 // Never use the evaluation queries or host-specific rules to decide.
-function improves(before: string, candidate: Recovery): boolean {
-  if (candidate.truncated || candidate.content.length > 190_000) return false
+function improves(before: string, candidate: Recovery, started: number): boolean {
+  if (candidate.truncated || candidate.content.length > 190_000) {
+    trace(candidate.truncated ? 'candidate_partial' : 'candidate_too_large', started)
+    return false
+  }
   const after = candidate.content.replace(/\s+/g, ' ').trim()
-  if (after.length < Math.max(200, before.length * 1.5)) return false
+  if (after.length < Math.max(200, before.length * 1.5)) {
+    trace('candidate_short', started)
+    return false
+  }
   const words = (s: string) => new Set(s.toLowerCase().match(/[\p{L}\p{N}]+/gu))
   const old = words(before)
   const next = words(after)
   const hits = [...old].filter(word => next.has(word)).length
   const anchors = [...old].slice(0, 6)
-  return old.size > 0 && hits * 2 >= old.size
-    && anchors.filter(word => next.has(word)).length >= Math.min(2, anchors.length)
+  const matched = anchors.filter(word => next.has(word)).length
+  trace(`overlap=${hits}/${old.size} anchors=${matched}/${anchors.length}`, started)
+  return old.size > 0 && hits * 2 >= old.size && matched >= Math.min(2, anchors.length)
 }
 
 // Use DSH's dispatch waterfall. Never re-enter ctx.web.fetch or replace provider settings.
@@ -138,7 +183,7 @@ export function wrap(local: Recover, nativeMs = 10_000) {
         const state = shell(candidate.content, false)
         if (state === 'restricted') return 'restricted'
         if (state) return 'shell'
-        if (route === 'upgrade' && !improves(sample.text, candidate)) return 'no_gain'
+        if (route === 'upgrade' && !improves(sample.text, candidate, started)) return 'no_gain'
         return 'accepted'
       }
       let decision = assess(recovered)
