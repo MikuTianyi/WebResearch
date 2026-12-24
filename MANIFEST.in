@@ -1,0 +1,2 @@
+include docs/*.md
+include tests/conftest.py tests/smoke_wheel.py

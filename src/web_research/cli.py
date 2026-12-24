@@ -1,0 +1,101 @@
+"""CLI uses one new, private directory per run. No implicit online fallback."""
+
+import argparse
+import sys
+from pathlib import Path
+
+from .demo import demo
+from .discovery import BraveProvider
+from .localio import read_local, reserve
+from .models import Options, ResearchError
+from .readers import HttpsReader, validate_url
+from .service import Service
+from .storage import Archive, encode
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ResearchError("invalid_arguments")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+
+def parser():
+    root = Parser(
+        prog="web-research", description="Search and read pages with offline evidence recall."
+    )
+    cmds = root.add_subparsers(required=True, dest="cmd")
+    for name, help_text in (
+        ("demo", "Use synthetic examples offline"),
+        ("read", "Read one public HTTPS URL"),
+        ("search", "Search with an explicitly configured provider"),
+        ("import-snapshot", "Read a local UTF-8 HTML or text file offline"),
+        ("recall", "Read an archived block offline"),
+    ):
+        sub = cmds.add_parser(name, help=help_text)
+        if name == "recall":
+            sub.add_argument("--run", type=Path, required=True)
+            sub.add_argument("--snapshot", required=True)
+            sub.add_argument("--block", required=True)
+            continue
+        sub.add_argument("--out", type=Path, required=True, help="New private directory")
+        if name == "demo":
+            sub.add_argument("--case", choices=["release", "music"], required=True)
+        elif name == "search":
+            sub.add_argument("question")
+            sub.add_argument("--provider", choices=["brave"], required=True)
+            sub.add_argument("--locale", default="en-US")
+        elif name == "read":
+            sub.add_argument("url")
+        else:
+            sub.add_argument("--file", type=Path, required=True)
+    return root
+
+
+def _run(args):
+    if args.cmd == "recall":
+        block = Archive().recall(args.run, args.snapshot, args.block)
+        sys.stdout.write(encode(block))
+        return 0
+    if args.cmd == "read":
+        validate_url(args.url)
+    elif args.cmd == "import-snapshot":
+        data = read_local(args.file)
+        if args.file.suffix.lower() not in (".txt", ".html", ".htm"):
+            raise ResearchError("unsupported_content")
+    reserve(args.out)
+    if args.cmd == "demo":
+        service, question, goal = demo(args.case)
+        report = service.research(question, goal=goal)
+    elif args.cmd == "search":
+        service = Service(provider=BraveProvider(), reader=HttpsReader())
+        report = service.research(args.question, options=Options(locale=args.locale))
+    elif args.cmd == "read":
+        service = Service(reader=HttpsReader())
+        report = service.read_url(args.url)
+    else:
+        service = Service()
+        mime = "text/plain" if args.file.suffix.lower() == ".txt" else "text/html"
+        report = service.import_snapshot(data, content_type=mime)
+    result = service.save(report, args.out, reserved=True)
+    sys.stdout.write(encode(result))
+    if report.status != "complete":
+        hint = " (set BRAVE_SEARCH_API_KEY)" if report.stop_reason == "missing_key" else ""
+        print(report.stop_reason + hint, file=sys.stderr)
+    return {"complete": 0, "partial": 2, "cancelled": 130, "failed": 1}[report.status]
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if getattr(stream, "reconfigure", None):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    try:
+        return _run(parser().parse_args(argv))
+    except ResearchError as exc:
+        print(exc.reason, file=sys.stderr)
+    except (ValueError, OSError):
+        print("invalid_input_or_storage_error", file=sys.stderr)
+    except KeyboardInterrupt:
+        return 130
+    return 1
