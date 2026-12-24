@@ -1,2 +1,2 @@
-include docs/*.md
+global-exclude *.md
 include tests/conftest.py tests/smoke_wheel.py tests/smoke_browser.py tests/smoke_isolation.py
