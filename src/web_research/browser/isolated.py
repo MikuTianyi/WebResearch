@@ -27,8 +27,8 @@ def _environment():
     return {key: os.environ[key] for key in keys if key in os.environ}
 
 
-def _launcher():
-    path = Path(__file__).resolve().with_name("_linux.py")
+def _launcher(*, native=False):
+    path = Path(__file__).resolve().with_name("_native_linux.py" if native else "_linux.py")
     if os.name == "nt":
         if not re.fullmatch("[A-Za-z]:", path.drive):
             raise ValueError

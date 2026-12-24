@@ -55,6 +55,8 @@ class Ledger:
                     )
                 }
                 usage.setdefault("browser_runs", []).append(usage["browser"])
+                if event.get("channel") == "native":
+                    usage["browser"]["requests"] = event.get("requests")
         return usage
 
 
