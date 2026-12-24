@@ -38,14 +38,16 @@ def recover(request):
     if type(budget) is not int or not 1 <= budget <= 30_000:
         raise ValueError
     route = request.get("route", "cascade")
-    if route not in ("cascade", "browser"):
+    if route not in ("cascade", "browser", "upgrade"):
         raise ValueError
     browser = Stage("p2", NativeReader())
-    reader = (
-        browser
-        if route == "browser"
-        else CascadeReader(p1=Stage("p1", HttpsReader(retry_transient=False)), p2=browser)
-    )
+    static = Stage("p1", HttpsReader(retry_transient=False))
+    if route == "browser":
+        reader = browser
+    elif route == "upgrade":
+        reader = static
+    else:
+        reader = CascadeReader(p1=static, p2=browser)
     service = Service(
         reader=reader,
         limits=Limits(url_ms=budget, deadline_ms=budget),

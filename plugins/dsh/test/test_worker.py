@@ -104,3 +104,12 @@ def test_direct_browser(monkeypatch, capsys):
     request["route"] = "unknown"
     assert invoke(monkeypatch, json.dumps(request).encode()) == {"ok": False}
     assert p2.call_count == 1
+
+
+def test_upgrade_does_not_escalate(monkeypatch):
+    monkeypatch.setattr(NativeReader, "fetch", Mock(side_effect=AssertionError))
+    p1 = Mock(return_value=Page(reason="timeout"))
+    monkeypatch.setattr(HttpsReader, "fetch", p1)
+    request = {"url": URL, "budgetMs": 7000, "route": "upgrade"}
+    assert invoke(monkeypatch, json.dumps(request).encode()) == {"ok": False}
+    assert p1.call_count == 1

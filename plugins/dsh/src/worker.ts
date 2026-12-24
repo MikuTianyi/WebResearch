@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 const script = fileURLToPath(new URL('../worker.py', import.meta.url))
 const MAX_REPLY = 4 * 1024 * 1024
 
-export type Route = 'cascade' | 'browser'
+export type Route = 'cascade' | 'browser' | 'upgrade'
 
 export function trace(event: string, started: number) {
   if (process.env.WEBRESEARCH_TRACE === '1') {

@@ -14,7 +14,7 @@ const networkFailures = new Set([
 
 // The HTTP provider returns HTML before DSH's model-facing Markdown renderer.
 // Only route high-confidence shells. An ordinary short answer is still useful.
-function shell(raw: string, html: boolean, truncated = false): boolean {
+function shell(raw: string, html: boolean, truncated = false, sample?: { text: string }): boolean {
   if (!raw.trim()) return true
   if (raw.length > 512_000) return false
   let text = raw
@@ -46,14 +46,19 @@ function shell(raw: string, html: boolean, truncated = false): boolean {
     if (truncated && !visible.some(line => line.trim())) return true
     text = visible.join('\n').replace(/&nbsp;|&#160;/gi, ' ')
   }
-  if (text.length > 2000 || /captcha|access denied|verify you are human|sign in to continue|too many requests|验证码|拒绝访问|请登录/i.test(text)) return false
+  if (/captcha|access denied|verify you are human|sign in to continue|too many requests|验证码|拒绝访问|请登录/i.test(text)) return false
+  if (sample) {
+    // Markdown link destinations inflate size and contribute no visible words.
+    sample.text = text.replace(/\]\([^)\n]{0,4096}\)/g, ']').replace(/\s+/g, ' ').trim()
+  }
+  if (text.length > 2000) return false
   const lines = text.split(/\r?\n/).map(x => x.trim()).filter(Boolean)
   const rest = lines.filter(x => !/^(?:home|menu|products|about(?: us)?|contact(?: us)?|privacy(?: policy)?|terms|首页|导航|关于我们|(?:©|copyright)\s*.{0,80})$/i.test(x))
   if (!rest.length) return mounted || (html && !lines.length && (scripted || /<nav\b/i.test(raw)))
   return rest.every(x => /^(?:loading|正在加载|加载中|(?:please |you need to )?enable javascript(?: to (?:continue|run this app))?|javascript (?:is )?required|请启用javascript)[.…。! ]*$/i.test(x))
 }
 
-function decide(result: ToolExecutionResult, nativeTimedOut: boolean): Route | undefined {
+function decide(result: ToolExecutionResult, nativeTimedOut: boolean, sample: { text: string }): Route | undefined {
   if (result.isError) {
     const code = result.error.info?.code
     if (nativeTimedOut && (code === 'WEB_ABORTED' || code === 'ABORTED')) return 'cascade'
@@ -71,7 +76,25 @@ function decide(result: ToolExecutionResult, nativeTimedOut: boolean): Route | u
   if ([404, 408, 500, 502, 503, 504].includes(page.statusCode)) return 'cascade'
   if (page.statusCode !== 200) return undefined
   if (body.kind !== 'html' && body.kind !== 'text') return
-  return shell(body.content, body.kind === 'html', page.truncated === true) ? 'browser' : undefined
+  // DSH 0.3.0-rc.4 also caps the HTML input before Markdown rendering.
+  const cut = page.truncated === true || body.content.length > 200_000
+  if (shell(body.content.slice(0, 200_000), body.kind === 'html', cut, sample)) return 'browser'
+  if (cut && sample.text.length >= 8 && sample.text.length < 10_000) return 'upgrade'
+}
+
+// Require a complete, materially longer candidate with overlapping vocabulary.
+// Never use the evaluation queries or host-specific rules to decide.
+function improves(before: string, candidate: Recovery): boolean {
+  if (candidate.truncated || candidate.reader !== 'static-v1' || candidate.content.length > 190_000) return false
+  const after = candidate.content.replace(/\s+/g, ' ').trim()
+  if (after.length < Math.max(200, before.length * 1.5)) return false
+  const words = (s: string) => new Set(s.toLowerCase().match(/[\p{L}\p{N}]+/gu))
+  const old = words(before)
+  const next = words(after)
+  const hits = [...old].filter(word => next.has(word)).length
+  const anchors = [...old].slice(0, 6)
+  return old.size > 0 && hits * 2 >= old.size
+    && anchors.filter(word => next.has(word)).length >= Math.min(2, anchors.length)
 }
 
 // Use DSH's dispatch waterfall. Never re-enter ctx.web.fetch or replace provider settings.
@@ -97,8 +120,9 @@ export function wrap(local: Recover, nativeMs = 10_000) {
       clearTimeout(timer)
       exec.signal = upstream
     }
+    const sample = { text: '' }
+    const route = decide(original, cutoff.signal.aborted, sample)
     const remaining = Math.floor(total - (performance.now() - started) - 100)
-    const route = decide(original, cutoff.signal.aborted)
     if (remaining < 500 || upstream.aborted || !route) {
       trace(upstream.aborted ? 'cancelled' : remaining < 500 ? 'budget' : 'pass', started)
       return original
@@ -106,8 +130,9 @@ export function wrap(local: Recover, nativeMs = 10_000) {
     trace(route, started)
 
     try {
-      const recovered = await local(url, remaining, upstream, route)
-      if (!recovered || upstream.aborted || shell(recovered.content, false)) {
+      const recovered = await local(url, route === 'upgrade' ? Math.min(remaining, 8000) : remaining, upstream, route)
+      if (!recovered || upstream.aborted || shell(recovered.content, false)
+        || (route === 'upgrade' && !improves(sample.text, recovered))) {
         trace('preserved', started)
         return original
       }

@@ -213,3 +213,32 @@ test('DSH dispatch routes empty app + footer and truncated HTML head before rend
   }
   assert.deepEqual(local.mock.calls.map(c => c.arguments[3]), ['browser', 'browser'])
 })
+
+test('truncated short results use bounded P1 and keep the original on weak candidates', async () => {
+  const source = page(200, 'Orbital mission')
+  source.value.truncated = true
+  for (const [candidate, accept] of [
+    [{...body, content: 'Orbital mission ' + 'verified details '.repeat(24)}, true],
+    [{...body, content: 'unrelated '.repeat(40)}, false],
+    [{...body, content: 'Orbital mission '.repeat(40), truncated: true}, false],
+    [undefined, false],
+  ]) {
+    let route
+    const run = plugin.wrap(async (_, ms, signal, mode) => {
+      route = mode
+      assert.ok(ms <= 8000)
+      return candidate
+    })
+    const result = await run(execution(), async () => source)
+    assert.equal(route, 'upgrade')
+    assert.equal(result === source, !accept)
+  }
+})
+
+test('HTML rendering cap triggers P1 even when upstream omitted the truncation flag', async () => {
+  const original = page(200, '<p>Short headline</p><script>' + 'x'.repeat(200000) + '</script>')
+  original.value.body.kind = 'html'
+  let selected
+  await plugin.wrap(async (_, ms, signal, route) => { selected = route })(execution(), async () => original)
+  assert.equal(selected, 'upgrade')
+})
