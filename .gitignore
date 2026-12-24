@@ -1,10 +1,44 @@
+# Python environments, caches and build artifacts
 .venv/
 __pycache__/
 *.egg-info/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
 build/
 dist/
-runs/
+
+# Local configuration and credentials. Keep sanitized templates visible.
 .env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+.envrc
+secrets.json
+credentials.json
+key.txt
+api_key.txt
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+/keys/
+/secrets/
+
+# Local runs, browser captures and private research
+runs/
+/work/
+/private/
+/reports/
+/docs/private/
+/experiments/private/
+*.log
+*.har
+*.private.md
