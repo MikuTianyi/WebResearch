@@ -1,0 +1,161 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { channel } from 'node:diagnostics_channel'
+import * as plugin from '../lib/index.js'
+import { decode, recover, workerEnv } from '../lib/worker.js'
+import { harness } from './host.mjs'
+
+const url = 'https://example.org/article?part=2'
+const body = { content: '补回的正文', reader: 'static-v1', truncated: false }
+const failure = (code, message = 'failure') => ({
+  isError: true, content: [], error: { message, info: { name: 'WebError', code } },
+})
+const page = (statusCode, content) => ({
+  isError: false, content: [],
+  value: { url, statusCode, body: { kind: 'text', content }, truncated: false },
+})
+const execution = () => ({
+  name: 'web_fetch', arguments: { url }, signal: new AbortController().signal,
+  definition: { host: 'independent', timeoutMs: 30_000 },
+})
+
+test('a native tool guard can deny the whole call before either reader starts', async t => {
+  const { ctx, fetchPage } = await harness()
+  const native = t.mock.method(globalThis, 'fetch', async () => Response.json({}, { status: 404 }))
+  const local = t.mock.fn(async () => body)
+  ctx.on('tools/execute', plugin.wrap(local))
+  ctx.tools.guard(() => 'Receipt of unapproved data is not permitted')
+  assert.equal((await fetchPage(url)).isError, true)
+  assert.equal(native.mock.callCount(), 0)
+  assert.equal(local.mock.callCount(), 0)
+})
+
+test('actual plugin lifecycle: native success starts no worker, rejected URL preserves failure',
+  { skip: !process.env.WEBRESEARCH_PYTHON }, async t => {
+    const { ctx, fetchPage } = await harness()
+    const native = t.mock.method(globalThis, 'fetch', async () => Response.json({ content: 'Native' }))
+    const starts = []
+    const listen = ({ process }) => starts.push(process)
+    const children = channel('child_process')
+    children.subscribe(listen)
+    t.after(() => children.unsubscribe(listen))
+    const handle = ctx.plugin(plugin)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal((await fetchPage(url)).value.body.content, 'Native')
+    assert.equal(starts.length, 0)
+    native.mock.mockImplementation(async () => Response.json({}, { status: 404 }))
+    const blocked = 'https://localhost/private'
+    const result = await fetchPage(blocked)
+    assert.equal(result.error.info.code, 'WEB_PROVIDER_ERROR')
+    assert.equal(starts.length, 1)
+    assert.ok(!starts[0].spawnargs.join(' ').includes(blocked))
+    assert.equal(starts[0].exitCode, 0)
+    await handle.dispose()
+    await fetchPage(blocked)
+    assert.equal(starts.length, 1)
+  })
+
+test('native DeepSeek provider runs exactly once, then DSH validates and renders recovery', async t => {
+  const { ctx, fetchPage, endpoint } = await harness()
+  const requests = []
+  let response
+  t.mock.method(globalThis, 'fetch', async (target, init) => {
+    requests.push([target, init.headers.authorization, JSON.parse(init.body)])
+    return response
+  })
+  const local = t.mock.fn(async () => body)
+  const stop = ctx.on('tools/execute', plugin.wrap(local))
+  const before = ctx.web.listProviders()
+  for (const [reply, expected, count] of [
+    [Response.json({ content: 'Native success' }), 'Native success', 0],
+    [Response.json({}, { status: 404 }), body.content, 1],
+    [Response.json({ content: '' }), body.content, 2],
+    [Response.json({}), body.content, 3],
+  ]) {
+    response = reply
+    const result = await fetchPage(url)
+    assert.equal(result.isError, false)
+    assert.equal(result.value.body.content, expected)
+    assert.equal(result.meta.url, url)
+    assert.match(result.content[0].text, /untrusted/)
+    assert.ok(result.content[0].text.includes(expected))
+    assert.equal(local.mock.callCount(), count)
+  }
+  for (const status of [401, 403, 429]) {
+    response = Response.json({}, { status })
+    assert.equal((await fetchPage(url)).isError, true)
+  }
+  assert.equal(local.mock.callCount(), 3)
+  assert.ok(local.mock.calls.every(c => c.arguments[0] === url))
+  assert.deepEqual(ctx.web.listProviders(), before)
+  await stop()
+  response = Response.json({}, { status: 404 })
+  assert.equal((await fetchPage(url)).isError, true)
+  assert.equal(requests.length, 8)
+  for (const request of requests) assert.deepEqual(request, [endpoint, 'Bearer offline-fixture', { url }])
+})
+
+test('native sub-timeout reserves time for recovery, caller cancellation does not', async t => {
+  const { ctx, fetchPage } = await harness()
+  const local = t.mock.fn(async () => body)
+  ctx.on('tools/execute', plugin.wrap(local, 35))
+  const controller = new AbortController()
+  let cancel = false
+  t.mock.method(globalThis, 'fetch', async (_, { signal }) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    if (cancel) controller.abort()
+  }))
+  assert.equal((await fetchPage(url)).value.body.content, body.content)
+  cancel = true
+  assert.equal((await fetchPage(url, controller.signal)).isError, true)
+  assert.equal(local.mock.callCount(), 1)
+})
+
+test('other tools, denials, non-HTTPS, credentials, host deadlines and useful pages pass through', async t => {
+  const local = t.mock.fn(async () => body)
+  const run = plugin.wrap(local)
+  for (const original of [
+    page(200, 'ok'), page(401, ''), page(403, ''), page(429, ''), page(451, ''),
+    ...['WEB_BLOCKED_URL', 'WEB_INVALID_URL', 'WEB_ABORTED', 'WEB_REDIRECT_BLOCKED',
+      'WEB_PROVIDER_CREDENTIAL_MISSING', 'WEB_FETCH_CERTIFICATE_INVALID',
+      'TOOL_TIMEOUT', 'UNKNOWN_TOOL', 'DENIED'].map(code => failure(code)),
+    failure('WEB_PROVIDER_ERROR', 'DeepSeek web credential resolution failed: unavailable'),
+  ]) {
+    assert.equal(await run(execution(), async () => original), original)
+  }
+  for (const patch of [{ name: 'web_search' }, { host: {} }, { definition: undefined },
+    { arguments: { url: 'file:///local' } }, { signal: AbortSignal.abort() }]) {
+    const original = failure('WEB_FETCH_TIMEOUT')
+    assert.equal(await run({ ...execution(), ...patch }, async () => original), original)
+  }
+  assert.equal(local.mock.callCount(), 0)
+})
+
+test('restore caller signal, preserve original if recovery fails and preserve partial flags', async () => {
+  for (const original of [page(200, 'Loading...'), page(404, 'missing'), failure('WEB_FETCH_TIMEOUT')]) {
+    const exec = execution()
+    const signal = exec.signal
+    const run = plugin.wrap(async (target, budget, outer) => {
+      assert.equal(target, url)
+      assert.ok(budget > 0 && budget < 30000)
+      assert.equal(outer, signal)
+      return { ...body, truncated: true }
+    })
+    const result = await run(exec, async () => original)
+    assert.equal(result.value.truncated, true)
+    assert.equal(exec.signal, signal)
+    assert.equal(await plugin.wrap(async () => undefined)(exec, async () => original), original)
+    assert.equal(await plugin.wrap(async () => { throw Error() })(exec, async () => original), original)
+  }
+})
+
+test('worker rejects broken replies and keeps DSH credentials out of the environment', async () => {
+  assert.equal(decode(Buffer.from(JSON.stringify({ ok: true, ...body }))).content, body.content)
+  for (const bad of ['{', '{}', '{"ok":false}', '{"ok":true,"content":"bad"}']) {
+    assert.equal(decode(Buffer.from(bad)), undefined)
+  }
+  for (const key of ['DEEPSEEK_API_KEY', 'PYTHONPATH', 'HTTP_PROXY', 'DSH_HOME']) {
+    assert.equal(key in workerEnv(), false)
+  }
+  assert.equal(await recover('missing-python-executable-12345', url, 1000, new AbortController().signal), undefined)
+})

@@ -1,0 +1,3 @@
+- insert:
+    - id: webresearch-fallback
+      name: dsh-webresearch
