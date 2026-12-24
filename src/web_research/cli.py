@@ -47,6 +47,11 @@ def parser():
                 choices=("deepseek",),
                 help="Send public URLs to DeepSeek Fetch, then use P1 and native P2",
             )
+            sub.add_argument(
+                "--p2-mode",
+                choices=("standard", "compat"),
+                help="P2 policy for cascades (default: standard). Compat permits public cross-site requests and temporary cookies.",
+            )
             sub.add_argument("--fetch-key-file", type=Path, help="Local DeepSeek key file")
         if name == "demo":
             sub.add_argument("--case", choices=["release", "music"], required=True)
@@ -61,6 +66,12 @@ def parser():
                 "--recipe", action="append", default=[], help="Enable an exact reviewed template"
             )
         elif name == "fetch":
+            sub.add_argument(
+                "--reader",
+                choices=("auto", "p1", "p2"),
+                default="auto",
+                help="Run the cascade or measure a single reader",
+            )
             sub.add_argument("url")
             sub.set_defaults(
                 cmd="read",
@@ -99,6 +110,15 @@ def _run(args):
         sys.stdout.write(encode(block))
         return 0
     if args.cmd in {"read", "search"}:
+        standalone = getattr(args, "reader", "auto")
+        if (standalone != "auto" and args.fetch_first) or (
+            args.p2_mode
+            and (
+                standalone == "p1"
+                or not (args.fetch_first or (args.cmd == "read" and args.mode == "fetch"))
+            )
+        ):
+            raise ResearchError("invalid_arguments")
         if args.fetch_key_file and not args.fetch_first:
             raise ResearchError("invalid_arguments")
         if args.fetch_first and (
@@ -146,6 +166,10 @@ def _run(args):
         data = read_local(args.file)
         if args.file.suffix.lower() not in (".txt", ".html", ".htm"):
             raise ResearchError("unsupported_content")
+    if args.cmd in {"read", "search"}:
+        from .browser.native import NativeReader
+
+        browser = NativeReader(compat=args.p2_mode == "compat")
     if getattr(args, "fetch_first", None):
         from .cascade import CascadeReader
         from .readers.deepseek import DeepSeekFetch
@@ -155,11 +179,16 @@ def _run(args):
             if args.fetch_key_file
             else None
         )
-        reader = CascadeReader(DeepSeekFetch(key=key))
+        reader = CascadeReader(DeepSeekFetch(key=key), p2=browser)
     elif args.cmd == "read" and args.mode == "fetch":
         from .cascade import CascadeReader
 
-        reader = CascadeReader()
+        if standalone == "p2":
+            reader = browser
+        elif standalone == "p1":
+            reader = HttpsReader(retry_transient=False)
+        else:
+            reader = CascadeReader(p2=browser)
     reserve(args.out)
     if args.cmd == "demo":
         service, question, goal = demo(args.case)

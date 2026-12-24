@@ -22,7 +22,10 @@ from web_research.readers.transport import _resolve, validate_url  # noqa: E402
 class Gate:
     """Pin one public endpoint per host for this visit, across all connections."""
 
-    def __init__(self, host, endpoint):
+    def __init__(self, host, endpoint, *, compat=False):
+        self.max_hosts = 64 if compat else 8
+        self.max_bytes = (64 if compat else 12) * 1024 * 1024
+        self.max_connections = 160 if compat else 20
         self.endpoints = {host: endpoint}
         self.pending = {}
         self.host_lock = threading.Lock()
@@ -41,7 +44,7 @@ class Gate:
             if name in self.endpoints:
                 return self.endpoints[name]
             if name not in self.pending:
-                if len(self.pending) >= 8:
+                if len(self.pending) >= self.max_hosts:
                     raise ValueError
                 self.pending[name] = threading.Lock()
             guard = self.pending[name]
@@ -84,7 +87,7 @@ class Gate:
                         if not chunk:
                             return
                         with self.lock:
-                            if self.total + len(chunk) > 12 * 1024 * 1024:
+                            if self.total + len(chunk) > self.max_bytes:
                                 self.limit = True
                                 self.done.set()
                                 return
@@ -95,7 +98,7 @@ class Gate:
 
     def accept(self, sock):
         sock.settimeout(0.25)
-        while not self.done.is_set() and self.n < 20:
+        while not self.done.is_set() and self.n < self.max_connections:
             try:
                 client, _ = sock.accept()
             except TimeoutError:
@@ -106,11 +109,15 @@ class Gate:
             threading.Thread(target=self.relay, args=(client,), daemon=True).start()
 
 
-def sandbox(path):
+def sandbox(path, *, compat=False):
     cmd = command(Path.home() / ".local/share/web-research/p2", "native")
     # Keep bwrap's new network namespace. AF_INET is for the loopback bridge only.
     cmd[cmd.index("RestrictAddressFamilies=AF_UNIX AF_NETLINK")] += " AF_INET"
     cmd[cmd.index("RuntimeMaxSec=12")] = "RuntimeMaxSec=33"
+    if compat:
+        for key, value in (("MemoryMax", "3072M"), ("CPUQuota", "300%"), ("TasksMax", "192")):
+            i = next(i for i, part in enumerate(cmd) if part.startswith(key + "="))
+            cmd[i] = key + "=" + value
     i = cmd.index("--remount-ro")
     mounts = [
         "--ro-bind",
@@ -130,17 +137,19 @@ def sandbox(path):
         "/worker.py",
         *(os.readlink("/proc/self/ns/" + k) for k in ("user", "pid", "net", "mnt")),
     ]
+    if compat:
+        cmd.append("--compat")
     return cmd
 
 
-def run(url):
+def run(url, *, compat=False):
     if sys.platform != "linux" or os.getuid() == 0:
         raise ValueError("requires non-root Linux")
     url = validate_url(url)
     parts = urlsplit(url)
     if parts.fragment or parts.port or not parts.hostname.isascii():
         raise ValueError("invalid target")
-    gate = Gate(parts.hostname, _resolve(parts.hostname, 6))
+    gate = Gate(parts.hostname, _resolve(parts.hostname, 6), compat=compat)
     with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as sock:
         path = Path(tmp) / "bridge"
         sock.bind(str(path))
@@ -149,7 +158,7 @@ def run(url):
         thread.start()
         try:
             proc = subprocess.run(
-                sandbox(path),
+                sandbox(path, compat=compat),
                 input=url.encode(),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -170,4 +179,8 @@ def run(url):
 
 if __name__ == "__main__":
     target = sys.stdin.buffer.read(8193).decode("utf8")
-    sys.stdout.buffer.write(json.dumps(run(target), ensure_ascii=False).encode("utf8"))
+    sys.stdout.buffer.write(
+        json.dumps(run(target, compat=sys.argv[1:] == ["--compat"]), ensure_ascii=False).encode(
+            "utf8"
+        )
+    )

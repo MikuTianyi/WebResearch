@@ -62,6 +62,75 @@ class NavigationChecks(unittest.TestCase):
                 self.assertFalse(page.text)
                 self.assertEqual(page.reason, reason)
 
+    def test_compat_mode_is_opt_in_and_bounded(self):
+        url = "https://example.org/doc"
+        with self.assertRaises(ValueError):
+            NativeReader(compat="false")
+        ctx = Context(url=url)
+        data = dict(
+            stop="ok",
+            stage="observe",
+            page_http=200,
+            requests=137,
+            bytes=15 * 1024 * 1024,
+            text="More resources",
+        )
+        with patch("web_research.browser.native._navigate", return_value=data) as call:
+            self.assertEqual(
+                NativeReader().fetch(url, context=Context(url=url)).reason, "browser_error"
+            )
+            page = NativeReader(compat=True).fetch(url, context=ctx)
+            self.assertEqual(page.text, data["text"])
+            self.assertEqual(call.call_args.kwargs, {"compat": True})
+            self.assertTrue(ctx.ledger.usage()["browser"]["compat"])
+            call.return_value = data | {"bytes": 65 * 1024 * 1024}
+            self.assertEqual(
+                NativeReader(compat=True).fetch(url, context=Context(url=url)).reason,
+                "browser_error",
+            )
+
+    def test_compat_gate_keeps_dns_checks(self):
+        gate = run.Gate("example.org", (socket.AF_INET, "1.1.1.1"), compat=True)
+        self.assertEqual(gate.max_connections, 160)
+        for host in (
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            "169.254.169.254",
+            "192.168.1.1",
+            "example.org:80",
+        ):
+            with self.assertRaises(ValueError):
+                gate.resolve(host)
+        with patch.object(
+            socket,
+            "getaddrinfo",
+            return_value=[
+                (socket.AF_INET, 1, 0, "", ("1.1.1.1", 443)),
+                (socket.AF_INET, 1, 0, "", ("10.0.0.2", 443)),
+            ],
+        ):
+            with self.assertRaisesRegex(ValueError, "non_public_address"):
+                gate.resolve("mixed.example.org")
+
+    def test_compat_browser_uses_native_networking(self):
+        browser = MagicMock(version="100")
+        ctx = browser.new_context.return_value
+        ctx.new_cdp_session.return_value.send.return_value = {
+            "frameTree": {"frame": {"id": "main"}}
+        }
+        ctx.new_page.return_value.goto.return_value.status = 500
+        self.assertEqual(
+            worker.visit(browser, "https://example.org/", {}, compat=True), "http_error"
+        )
+        self.assertEqual(browser.new_context.call_args.kwargs["service_workers"], "allow")
+        self.assertFalse(browser.new_context.call_args.kwargs["accept_downloads"])
+        ctx.route_web_socket.assert_not_called()
+        self.assertNotIn(
+            "Fetch.enable",
+            [c.args[0] for c in ctx.new_cdp_session.return_value.send.call_args_list],
+        )
+
     def test_limit(self):
         gate = run.Gate("example.org", (socket.AF_INET, "192.0.2.1"))
         gate.total = 12 * 1024 * 1024

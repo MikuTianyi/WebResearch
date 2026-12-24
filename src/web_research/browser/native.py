@@ -1,4 +1,4 @@
-"""Networked P2. Anonymous same-origin navigation with bounded public HTTPS dependencies."""
+"""Networked P2. Anonymous browsing via the public HTTPS gate."""
 
 import json
 import re
@@ -10,10 +10,10 @@ from .isolated import _environment, _launcher
 from .protocol import _object
 
 
-def _navigate(url, timeout):
+def _navigate(url, timeout, *, compat=False):
     try:
         raw = subprocess.run(
-            _launcher(native=True),
+            _launcher(native=True) + (["--compat"] if compat else []),
             input=url.encode("utf8"),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -83,19 +83,29 @@ def _page(data):
 class NativeReader:
     """Count a top-level read and separately record Chromium resource requests."""
 
+    def __init__(self, *, compat=False):
+        if type(compat) is not bool:
+            raise ValueError("compat must be boolean")
+        self.compat = compat
+
     def fetch(self, url, *, context):
         target = validate_url(url).partition("#")[0]
         context.preflight("https")
         seq = context.start_isolated_browser(batch=True)
         ev = context.ledger.events[seq - 1]
-        ev.update(channel="native", navigations=None)
+        ev.update(channel="native", navigations=None, compat=self.compat)
         attempt = context.dispatch("https")
         size = 0
         try:
-            result = _navigate(target, min(33, context.remaining()))
+            timeout = min(33, context.remaining())
+            result = (
+                _navigate(target, timeout, compat=True)
+                if self.compat
+                else _navigate(target, timeout)
+            )
             for k, limit in (
-                ("bytes", 12 * 1024 * 1024),
-                ("requests", 55),
+                ("bytes", (64 if self.compat else 12) * 1024 * 1024),
+                ("requests", 2**24 if self.compat else 55),
                 ("blocked", 2**24),
                 ("panels", 24),
             ):

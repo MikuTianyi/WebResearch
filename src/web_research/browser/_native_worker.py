@@ -50,7 +50,7 @@ class Bridge(socketserver.BaseRequestHandler):
                 rb"CONNECT ([a-z0-9.-]{1,253}|\[[0-9a-f:]+\]):443 HTTP/1\.1",
                 data.split(b"\r\n", 1)[0],
             )
-            if not match or match[1] not in self.server.hosts:
+            if not match or (self.server.hosts is not None and match[1] not in self.server.hosts):
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                 return
             with socket.socket(socket.AF_UNIX) as upstream:
@@ -160,7 +160,7 @@ def merge_panels(text, panels):
     return text[:360000], count
 
 
-def visit(browser, url, record, hosts=None):
+def visit(browser, url, record, hosts=None, *, compat=False):
     origin = "https://" + urlsplit(url).netloc
     if hosts is None:
         hosts = set()
@@ -178,6 +178,8 @@ def visit(browser, url, record, hosts=None):
             last_data = time.monotonic()
 
     def requested(req):
+        if compat:
+            record["requests"] += 1
         if req.resource_type in ("xhr", "fetch"):
             pending_data.add(req)
 
@@ -185,12 +187,13 @@ def visit(browser, url, record, hosts=None):
         ctx = browser.new_context(
             java_script_enabled=True,
             accept_downloads=False,
-            service_workers="block",
+            service_workers="allow" if compat else "block",
             permissions=[],
         )
         page = ctx.new_page()
         ctx.on("page", lambda p: p.close())
-        ctx.route_web_socket("**/*", lambda ws: ws.close())
+        if not compat:
+            ctx.route_web_socket("**/*", lambda ws: ws.close())
         page.on("dialog", lambda d: d.dismiss())
         page.on("download", lambda d: d.cancel())
         session = ctx.new_cdp_session(page)
@@ -301,7 +304,11 @@ def visit(browser, url, record, hosts=None):
 
         def response(res):
             nonlocal stopped, restart, settled
-            if res.url.startswith(origin + "/") and res.status in (401, 403, 429, 451):
+            if compat:
+                # Subframes and third-party responses must not overwrite the top-level status.
+                if res.request.resource_type != "document" or res.frame != page.main_frame:
+                    return
+            if (compat or res.url.startswith(origin + "/")) and res.status in (401, 403, 429, 451):
                 stopped = True
                 record["refusal"] = res.status
             if res.request.resource_type == "document":
@@ -319,8 +326,13 @@ def visit(browser, url, record, hosts=None):
         page.on("requestfinished", finished)
         page.on("requestfailed", finished)
         page.on("response", response)
-        session.on("Fetch.requestPaused", route)
-        session.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+        # Compatibility mode uses Chromium's native request stack. The separate
+        # network namespace still has no route except the public-IP TLS gate.
+        if not compat:
+            session.on("Fetch.requestPaused", route)
+            session.send(
+                "Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}
+            )
         return ctx, page, session
 
     record["stage"] = "page"
@@ -390,7 +402,14 @@ def visit(browser, url, record, hosts=None):
         text = v
         if time.monotonic() > deadline:
             break
-    if not page.url.startswith(origin + "/"):
+    final = urlsplit(page.url)
+    if (
+        final.scheme != "https"
+        or not final.hostname
+        or final.username is not None
+        or final.port not in (None, 443)
+        or (not compat and not page.url.startswith(origin + "/"))
+    ):
         return "navigation_blocked"
     if stopped:
         return "resource_refused"
@@ -429,6 +448,9 @@ def visit(browser, url, record, hosts=None):
 
 
 def main():
+    compat = sys.argv[-1:] == ["--compat"]
+    if compat:
+        sys.argv.pop()
     check()
     url = sys.stdin.buffer.read(8193).decode()
     sys.path.insert(0, "/runtime")
@@ -440,7 +462,7 @@ def main():
         sync_playwright() as pw,
     ):
         proxy.daemon_threads = True
-        proxy.hosts = {urlsplit(url).netloc.encode("ascii")}
+        proxy.hosts = None if compat else {urlsplit(url).netloc.encode("ascii")}
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
         browser = pw.chromium.launch(
             chromium_sandbox=True,
@@ -450,7 +472,7 @@ def main():
             args=["--disable-quic", "--disable-background-networking"],
         )
         try:
-            rec["stop"] = visit(browser, url, rec, proxy.hosts)
+            rec["stop"] = visit(browser, url, rec, proxy.hosts, compat=compat)
         except Exception as exc:
             msg = re.search(r"net::(ERR_[A-Z_]+)", str(exc))
             rec.setdefault("stop", msg[1] if msg else type(exc).__name__)

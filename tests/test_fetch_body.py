@@ -194,3 +194,26 @@ def test_cli_equivalence_and_keyword_mode(monkeypatch, tmp_path, capsys):
         == 1
     )
     assert not (tmp_path / "bad").exists()
+
+
+def test_cli_independent_readers(tmp_path, monkeypatch, capsys):
+    seen = []
+
+    def fake(self, url, *, context):
+        seen.append(self.compat)
+        return Page(HTML)
+
+    monkeypatch.setattr("web_research.browser.native.NativeReader.fetch", fake)
+    monkeypatch.setattr("web_research.readers.HttpsReader.fetch", lambda *a, **kw: Page(HTML))
+    for i, flags in enumerate(
+        [["--reader", "p1"], ["--reader", "p2"], ["--reader", "p2", "--p2-mode", "compat"]]
+    ):
+        assert main(["fetch", URL, "--out", str(tmp_path / str(i)), *flags]) == 0
+        assert json.loads(capsys.readouterr().out)["content"]
+    assert seen == [False, True]
+    assert (
+        main(
+            ["fetch", URL, "--out", str(tmp_path / "bad"), "--reader", "p1", "--p2-mode", "compat"]
+        )
+        == 1
+    )

@@ -57,6 +57,7 @@ class Ledger:
                 usage.setdefault("browser_runs", []).append(usage["browser"])
                 if event.get("channel") == "native":
                     usage["browser"]["requests"] = event.get("requests")
+                    usage["browser"]["compat"] = event.get("compat", False)
                     usage["browser"]["panels"] = event.get("panels", 0)
         return usage
 
