@@ -93,7 +93,12 @@ class NativeReader:
         size = 0
         try:
             result = _navigate(target, min(33, context.remaining()))
-            for k, limit in (("bytes", 12 * 1024 * 1024), ("requests", 55), ("blocked", 2**24)):
+            for k, limit in (
+                ("bytes", 12 * 1024 * 1024),
+                ("requests", 55),
+                ("blocked", 2**24),
+                ("panels", 24),
+            ):
                 n = result.get(k, 0)
                 if type(n) is not int or not 0 <= n <= limit:
                     raise ValueError
@@ -107,6 +112,7 @@ class NativeReader:
                 version=version,
                 requests=result.get("requests"),
                 denied=result.get("blocked"),
+                panels=result.get("panels", 0),
             )
         except ResearchError as exc:
             page = Page(reason=exc.reason)

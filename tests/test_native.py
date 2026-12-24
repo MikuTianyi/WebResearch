@@ -12,6 +12,21 @@ from web_research.policy import Context
 
 
 class NavigationChecks(unittest.TestCase):
+    def test_alternate_panels_preserve_offsets_and_deduplicate(self):
+        visible = "Title\nFirst example"
+        text, count = worker.merge_panels(
+            visible,
+            [
+                {"title": "First", "text": "First   example"},
+                {"title": "Second", "text": "Second example"},
+                {"title": "Duplicate", "text": "Second\nexample"},
+            ],
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(text, visible + "\n\n[Tab: Second]\nSecond example")
+        text, count = worker.merge_panels("x" * 359999, [{"title": "More", "text": "Extra"}])
+        self.assertEqual(len(text), 360000)
+
     def test_native_result(self):
         url = "https://example.org/page"
         ctx = Context(url=url)
@@ -20,6 +35,7 @@ class NavigationChecks(unittest.TestCase):
             stage="observe",
             page_http=200,
             requests=3,
+            panels=2,
             bytes=420,
             text="A visible paragraph",
             loading=True,
@@ -31,12 +47,14 @@ class NavigationChecks(unittest.TestCase):
             self.assertEqual(page.extractor_version, "native-dom-v1")
             stats = ctx.ledger.usage()
             self.assertEqual(stats["browser"]["requests"], 3)
+            self.assertEqual(stats["browser"]["panels"], 2)
             self.assertEqual(stats["policy_calls"], 0)
             self.assertEqual(stats["bytes"], 420)
             for change, reason in [
                 ({"refusal": 429}, "rate_limited"),
                 ({"page_http": 403}, "restricted"),
                 ({"requests": 56}, "browser_error"),
+                ({"panels": 25}, "browser_error"),
                 ({"stop": "challenge"}, "restricted"),
             ]:
                 call.return_value = data | change

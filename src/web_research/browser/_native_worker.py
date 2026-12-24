@@ -71,6 +71,95 @@ class Bridge(socketserver.BaseRequestHandler):
             return
 
 
+# Read only semantically linked, already-present panels. No page event handlers,
+# synthetic clicks or network actions are needed to inspect alternate examples.
+PANELS = r"""(() => {
+    const root = document.querySelector('main, [role=main]') || document.body;
+    const seen = new Set();
+    const results = [];
+    let remaining = 60000, work = 16000;
+    const avoid = 'form,input,textarea,select,button,script,style,template,noscript,' +
+        'iframe,object,embed,svg,[contenteditable],[inert],[role=dialog]';
+    function add(label, target) {
+        if (!target || !label || !label.checkVisibility() || target.checkVisibility()
+            || !root.contains(target) || !root.contains(label) || target.contains(label)
+            || target.closest(avoid) || label.closest('form,[inert],[role=dialog]')
+            || remaining <= 0 || results.length >= 24 || work <= 0) return;
+        const title = (label.innerText || "").trim().replace(/\s+/g,' ').slice(0,80);
+        if (!title) return;
+        const nodes = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+        let text = '', n;
+        while (work-- > 0 && (n = nodes.nextNode()) && text.length < remaining) {
+            const el = n.parentElement;
+            if (el.closest(avoid)) continue;
+            const hidden = el.closest('[hidden],[aria-hidden=true]');
+            if (hidden && hidden !== target && target.contains(hidden)) continue;
+            if (n.previousSibling?.nodeType === 1 && n.previousSibling.matches('p,li,div,br,pre')) text += '\n';
+            text += n.data.slice(0,remaining - text.length);
+        }
+        text = text.trim();
+        if (!text || seen.has(text)) return;
+        seen.add(text);
+        remaining -= text.length;
+        results.push({title,text});
+    }
+    const tabs = root.querySelectorAll('[role=tab][aria-controls], [role=tabpanel][aria-labelledby]');
+    for (let i=0; i<Math.min(tabs.length,96); ++i) {
+        const el = tabs[i];
+        const panel = el.getAttribute('role') === 'tabpanel' ? el :
+            document.getElementById(el.getAttribute('aria-controls'));
+        const tab = panel === el ? document.getElementById(el.getAttribute('aria-labelledby')) : el;
+        if (panel?.getAttribute('role') === 'tabpanel' && tab?.getAttribute('role') === 'tab')
+            add(tab, panel);
+    }
+    // Some tablists pair siblings by order, with no IDs. Require matching
+    // cardinality and an active tab/panel pair to avoid guessing associations.
+    const lists = root.querySelectorAll('[role=tablist]');
+    for (let i=0; i<Math.min(lists.length,24); ++i) {
+        const list = lists[i], box = list.nextElementSibling;
+        if (!box) continue;
+        const labels = [...list.querySelectorAll(':scope > [role=tab]')];
+        if (labels.length < 2 || labels.length > 16 || labels.some(t=>t.hasAttribute('aria-controls'))) continue;
+        const group = box.matches('[role=tabpanel]') ? list.parentElement : box;
+        const panes = group.querySelectorAll(':scope > [role=tabpanel]');
+        if (panes.length !== labels.length || !labels.some((t,j)=>
+            t.getAttribute('aria-selected') === 'true' && panes[j].checkVisibility())) continue;
+        labels.forEach((t,j)=>add(t, panes[j]));
+    }
+    // Radio groups often pair labels with sibling code samples by position.
+    const radios = root.querySelectorAll('input[type=radio][name]');
+    const groups = new Set();
+    for (let i=0; i<Math.min(radios.length,64); ++i) {
+        const r = radios[i], bar = r.parentElement;
+        if (groups.has(bar) || bar.closest('form')) continue;
+        groups.add(bar);
+        const options = [...bar.querySelectorAll('input[type=radio]')];
+        const samples = bar.nextElementSibling?.querySelectorAll('pre');
+        if (options.length < 2 || options.length > 16 || samples?.length !== options.length ||
+            !options.every(o => o.name === r.name) || !options.some((o,j)=>o.checked && samples[j].checkVisibility())) continue;
+        options.forEach((o,j)=>add(o.labels?.[0],samples[j]));
+    }
+    return results;
+})()"""
+
+
+def merge_panels(text, panels):
+    """Append alternate panels without moving the original outline offsets."""
+    visible = " ".join(text.split())
+    seen = set()
+    count = 0
+    for panel in panels[:24]:
+        key = " ".join(panel["text"].split())
+        if not key or key in seen or key in visible:
+            continue
+        seen.add(key)
+        text += "\n\n[Tab: " + panel["title"] + "]\n" + panel["text"]
+        count += 1
+        if len(text) >= 360000:
+            break
+    return text[:360000], count
+
+
 def visit(browser, url, record, hosts=None):
     origin = "https://" + urlsplit(url).netloc
     if hosts is None:
@@ -79,6 +168,18 @@ def visit(browser, url, record, hosts=None):
     record.update(version=ua, blocked=0, requests=0, scripts=0, data=0, redirects=0)
     deadline = time.monotonic() + 28
     stopped = False
+    pending_data = set()
+    last_data = 0.0
+
+    def finished(req):
+        nonlocal last_data
+        if req in pending_data:
+            pending_data.discard(req)
+            last_data = time.monotonic()
+
+    def requested(req):
+        if req.resource_type in ("xhr", "fetch"):
+            pending_data.add(req)
 
     def context_for():
         ctx = browser.new_context(
@@ -214,6 +315,9 @@ def visit(browser, url, record, hosts=None):
                     and res.headers.get("location") == url
                 )
 
+        page.on("request", requested)
+        page.on("requestfinished", finished)
+        page.on("requestfailed", finished)
         page.on("response", response)
         session.on("Fetch.requestPaused", route)
         session.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
@@ -280,7 +384,8 @@ def visit(browser, url, record, hosts=None):
                 if(d)d.open=true;return !!d})()""")
             )
         loaded = evaluate("document.readyState !== 'loading'")
-        if loaded and (n >= 12 or (n >= 3 and v == text and len(text) > 500)):
+        quiet = not pending_data and time.monotonic() - last_data >= 0.45
+        if loaded and (n >= 12 or (quiet and n >= 3 and v == text and len(text) > 500)):
             break
         text = v
         if time.monotonic() > deadline:
@@ -289,7 +394,7 @@ def visit(browser, url, record, hosts=None):
         return "navigation_blocked"
     if stopped:
         return "resource_refused"
-    record["text"] = v
+    record["text"], record["panels"] = merge_panels(v, evaluate(PANELS))
     record["title"] = evaluate("document.title.slice(0, 1024)")
     # Only label unique visible lines. The original text remains available to search.
     record["outline"] = evaluate("""(() => {
