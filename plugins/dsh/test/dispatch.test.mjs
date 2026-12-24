@@ -308,3 +308,19 @@ test('visible words still count after a quoted delimiter in a tag', async () => 
     execution(), async () => original)
   assert.equal(result, original)
 })
+
+test('only the explicit compatibility mode crosses the worker environment boundary', () => {
+  const key = 'WEBRESEARCH_P2_MODE'
+  const previous = process.env[key]
+  try {
+    delete process.env[key]
+    assert.equal(workerEnv()[key], undefined)
+    process.env[key] = '1'
+    assert.equal(workerEnv()[key], undefined)
+    process.env[key] = 'compat'
+    assert.equal(workerEnv()[key], 'compat')
+  } finally {
+    if (previous === undefined) delete process.env[key]
+    else process.env[key] = previous
+  }
+})

@@ -1,6 +1,7 @@
 """One local fallback per process. The host owns the upstream fetch and credentials."""
 
 import json
+import os
 import sys
 
 from web_research import CascadeReader, Limits, ResearchError, Service
@@ -40,7 +41,8 @@ def recover(request):
     route = request.get("route", "cascade")
     if route not in ("cascade", "browser"):
         raise ValueError
-    browser = Stage("p2", NativeReader())
+    compat = os.environ.get("WEBRESEARCH_P2_MODE") == "compat"
+    browser = Stage("p2", NativeReader(compat=True) if compat else NativeReader())
     static = Stage("p1", HttpsReader(retry_transient=False))
     if route == "browser":
         reader = browser

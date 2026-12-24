@@ -33,6 +33,8 @@ export function workerEnv(): NodeJS.ProcessEnv {
     'TEMP', 'TMP', 'HOME', 'LANG', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']) {
     if (process.env[key]) env[key] = process.env[key]
   }
+  // Only the local host can select the browser policy. Never use tool arguments.
+  if (process.env.WEBRESEARCH_P2_MODE === 'compat') env.WEBRESEARCH_P2_MODE = 'compat'
   return env
 }
 

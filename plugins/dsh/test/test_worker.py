@@ -122,3 +122,21 @@ def test_truncated_static_escalates_once(monkeypatch, capsys):
         "p2:start",
         "p2:received",
     ]
+
+
+@pytest.mark.parametrize(
+    "mode,expected", [("compat", True), ("standard", False), ("unknown", False)]
+)
+def test_p2_policy_comes_from_host(monkeypatch, mode, expected):
+    monkeypatch.setenv("WEBRESEARCH_P2_MODE", mode)
+    seen = []
+
+    def browser(self, url, *, context):
+        seen.append(self.compat)
+        return Page("Browser article", "text/plain", 200, extractor_version="native-dom-v1")
+
+    monkeypatch.setattr(NativeReader, "fetch", browser)
+    request = {"url": URL, "budgetMs": 6000, "route": "browser"}
+    assert invoke(monkeypatch, json.dumps(request).encode())["ok"]
+    assert not invoke(monkeypatch, json.dumps(dict(request, compat=True)).encode())["ok"]
+    assert seen == [expected]
