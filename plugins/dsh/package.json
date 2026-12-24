@@ -1,6 +1,6 @@
 {
   "name": "dsh-webresearch",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "license": "MIT",
   "description": "Recover failed native web_fetch calls in DeepSeek Harness with WebResearch",
   "type": "module",

@@ -39,6 +39,12 @@ test('actual plugin lifecycle: native success starts no worker, rejected URL pre
     const children = channel('child_process')
     children.subscribe(listen)
     t.after(() => children.unsubscribe(listen))
+    const prior = process.env.WEBRESEARCH_FETCH_MODE
+    t.after(() => {
+      if (prior === undefined) delete process.env.WEBRESEARCH_FETCH_MODE
+      else process.env.WEBRESEARCH_FETCH_MODE = prior
+    })
+    delete process.env.WEBRESEARCH_FETCH_MODE
     const handle = ctx.plugin(plugin)
     await new Promise(resolve => setImmediate(resolve))
     assert.equal((await fetchPage(url)).value.body.content, 'Native')
@@ -323,4 +329,76 @@ test('only the explicit compatibility mode crosses the worker environment bounda
     if (previous === undefined) delete process.env[key]
     else process.env[key] = previous
   }
+})
+
+test('host policy is opt-in and independent of the browser policy', { skip: !process.env.WEBRESEARCH_PYTHON }, async t => {
+  const key = 'WEBRESEARCH_FETCH_MODE'
+  const saved = process.env[key]
+  t.after(() => {
+    if (saved === undefined) delete process.env[key]
+    else process.env[key] = saved
+  })
+  for (const mode of ['standard', 'invalid', 'quality']) {
+    process.env[key] = mode
+    assert.equal(workerEnv()[key], undefined)
+    let handler
+    plugin.apply({ on: (_, fn) => { handler = fn } })
+    const original = page(200, 'Short native report')
+    const exec = execution()
+    exec.arguments.url = 'https://localhost/private'
+    exec.arguments.mode = 'quality'
+    const starts = []
+    const listen = ({ process }) => starts.push(process)
+    const children = channel('child_process')
+    children.subscribe(listen)
+    try {
+      assert.equal(await handler(exec, async () => original), original)
+      assert.equal(starts.length, mode === 'quality' ? 1 : 0)
+    } finally { children.unsubscribe(listen) }
+  }
+})
+
+const topic = 'Season results home away points team score '
+const quality = local => plugin.wrap(local, 10_000, 'quality')
+const browserPage = content => ({ ...body, reader: 'native-dom-v1', content })
+
+test('quality checks short pages and scripted tables, including shorter enriched data', async () => {
+  for (const markup of ['Season results', '<table><tr><td>' + topic.repeat(14) + '</td></tr></table><script src="rows.js"></script>']) {
+    const original = page(200, markup)
+    original.value.body.kind = 'html'
+    const routes = []
+    const enriched = browserPage(topic.repeat(12) + ' newly loaded rows')
+    const local = async (_, ms, signal, route) => {
+      routes.push(route)
+      return route === 'browser' ? enriched : { ...body, content: topic.repeat(10) }
+    }
+    assert.equal(await plugin.wrap(local)(execution(), async () => original), original)
+    assert.deepEqual(routes, [])
+    const result = await quality(local)(execution(), async () => original)
+    assert.deepEqual(routes, ['cascade', 'browser'])
+    assert.equal(result.value.body.content, enriched.content)
+  }
+})
+
+test('quality accepts a modest expansion and keeps P1 if the browser adds nothing', async () => {
+  const original = page(200, topic.repeat(12))
+  original.value.truncated = true
+  const first = { ...body, content: topic.repeat(13) + ' extra detail' }
+  for (const second of [undefined, browserPage('Other '.repeat(150)), browserPage(topic.repeat(12)), new Error()]) {
+    const result = await quality(async (_, ms, signal, route) => {
+      if (route === 'cascade') return first
+      if (second instanceof Error) throw second
+      return second
+    })(execution(), async () => original)
+    assert.equal(result.value.body.content, first.content)
+  }
+})
+
+test('quality preserves access restrictions and ordinary long articles', async t => {
+  const local = t.mock.fn(async () => body)
+  for (const original of [page(403, ''), page(200, 'Access denied'), page(200, topic.repeat(15)),
+    failure('WEB_REDIRECT_BLOCKED')]) {
+    assert.equal(await quality(local)(execution(), async () => original), original)
+  }
+  assert.equal(local.mock.callCount(), 0)
 })
