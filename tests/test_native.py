@@ -45,10 +45,10 @@ class NavigationChecks(unittest.TestCase):
                 self.assertEqual(page.reason, reason)
 
     def test_limit(self):
-        gate = run.Gate((socket.AF_INET, "192.0.2.1"))
+        gate = run.Gate("example.org", (socket.AF_INET, "192.0.2.1"))
         gate.total = 12 * 1024 * 1024
         client = MagicMock()
-        client.recv.return_value = b"data"
+        client.recv.side_effect = [bytes([11]), b"example.org", b"data"]
         with (
             patch.object(run.socket, "socket") as mock,
             patch.object(run.select, "select", return_value=([client], [], [])),
@@ -65,7 +65,7 @@ class NavigationChecks(unittest.TestCase):
             b"CONNECT example.org:80 HTTP/1.1",
             b"GET / HTTP/1.1",
         ]:
-            server = MagicMock(expected=b"CONNECT example.org:443 HTTP/1.1")
+            server = MagicMock(hosts={b"example.org"})
             client = MagicMock()
             client.recv.return_value = req + b"\r\n\r\n"
             with patch.object(worker.socket, "socket") as remote:
@@ -85,6 +85,20 @@ class NavigationChecks(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(ValueError, "non_public_address"):
                     run._resolve("example.org", 1)
+
+    def test_resource_pinning(self):
+        gate = run.Gate("example.org", (socket.AF_INET, "1.1.1.1"))
+        with patch.object(run, "_resolve", return_value=(socket.AF_INET, "8.8.8.8")) as lookup:
+            for invalid in ("127.0.0.1", "host.local", "a.test:80", "a.test/path", "[::1]"):
+                with self.assertRaises(ValueError):
+                    gate.resolve(invalid)
+            for _ in range(2):
+                self.assertEqual(gate.resolve("assets.example.org")[1], "8.8.8.8")
+            lookup.assert_called_once_with("assets.example.org", 4)
+            for i in range(7):
+                gate.resolve(f"cdn{i}.example.org")
+            with self.assertRaises(ValueError):
+                gate.resolve("extra.example.org")
 
     def test_mounts(self):
         base = [
@@ -199,6 +213,12 @@ class NavigationChecks(unittest.TestCase):
             cdp.send.call_args.args[1]["headers"], [dict(name="Accept", value="text/html")]
         )
         self.assertEqual(dispatch(url + "app.js"), yes)
+        self.assertEqual(dispatch("https://assets.example.org/app.js"), yes)
+        self.assertEqual(dispatch("https://data.example.org/index", "XHR"), yes)
+        self.assertEqual(dispatch("https://user@assets.example.org/x"), no)
+        self.assertEqual(dispatch("http://assets.example.org/x"), no)
+        self.assertEqual(dispatch("https://assets.example.org:444/x"), no)
+        self.assertEqual(dispatch("https://assets.example.org/img", "Image"), no)
         self.assertEqual(dispatch(url + "private"), yes)
         self.assertEqual(dispatch(url + "a", "Fetch", "POST"), no)
         self.assertEqual(dispatch(url + "a", frame="sub"), no)
@@ -209,6 +229,12 @@ class NavigationChecks(unittest.TestCase):
         self.assertEqual(dispatch(url + "next", "Document", redirectedRequestId="first"), yes)
         self.assertEqual(dispatch(url + "other", "Document"), no)
         self.assertEqual(dispatch(url + "file", "Media"), no)
+        response = MagicMock(url=url + "next", status=200, headers={})
+        response.request.resource_type = "document"
+        page_ctx.new_page.return_value.on.call_args.args[1](response)
+        self.assertEqual(dispatch(url + "logout", "Document"), no)
+        self.assertEqual(dispatch("https://assets.example.org/new", "Document"), no)
+        self.assertEqual(dispatch(url + "canonical", "Document"), yes)
 
 
 if __name__ == "__main__":

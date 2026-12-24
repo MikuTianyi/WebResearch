@@ -46,12 +46,17 @@ class Bridge(socketserver.BaseRequestHandler):
                 if not piece:
                     return
                 data += piece
-            if data.split(b"\r\n", 1)[0] != self.server.expected:
+            match = re.fullmatch(
+                rb"CONNECT ([a-z0-9.-]{1,253}|\[[0-9a-f:]+\]):443 HTTP/1\.1",
+                data.split(b"\r\n", 1)[0],
+            )
+            if not match or match[1] not in self.server.hosts:
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                 return
             with socket.socket(socket.AF_UNIX) as upstream:
                 upstream.settimeout(6)
                 upstream.connect("/uplink")
+                upstream.sendall(bytes([len(match[1])]) + match[1])
                 client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 while True:
                     ready = select.select([client, upstream], [], [], 10)[0]
@@ -66,8 +71,10 @@ class Bridge(socketserver.BaseRequestHandler):
             return
 
 
-def visit(browser, url, record):
+def visit(browser, url, record, hosts=None):
     origin = "https://" + urlsplit(url).netloc
+    if hosts is None:
+        hosts = set()
     ua = browser.version
     record.update(version=ua, blocked=0, requests=0, scripts=0, data=0, redirects=0)
     deadline = time.monotonic() + 28
@@ -89,21 +96,35 @@ def visit(browser, url, record):
         frame = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
         docs = 0
         restart = False
+        settled = False
+        last_document = None
 
         def allow(ev):
-            nonlocal docs, restart
+            nonlocal docs, restart, settled, last_document
             req = ev["request"]
             addr = req["url"]
             kind = ev["resourceType"]
+            parsed = urlsplit(addr)
+            external = not addr.startswith(origin + "/")
             if (
                 stopped
                 or time.monotonic() >= deadline
                 or record["requests"] >= 55
                 or req["method"] != "GET"
-                or not addr.startswith(origin + "/")
+                or parsed.scheme != "https"
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.port not in (443, None)
+                or (external and kind not in ("Script", "Stylesheet", "Font", "XHR", "Fetch"))
+                or (external and parsed.hostname.endswith((".local", ".localhost")))
                 or ev.get("frameId") != frame
                 or len(addr) > 4096
                 or re.search(r"(?i)%(?:2e|2f|5c|00)|\\", addr)
+            ):
+                return False
+            if docs and re.search(
+                r"(?i)(?:^|[/&?=._-])(?:signout|logout|login|auth|delete|remove|reset|purchase|cart|checkout|submit|upload|download|track|analytics|beacon|collect|subscribe)(?:[/&?=._-]|$)",
+                addr,
             ):
                 return False
             # Chromium can restart an identical navigation after a synthetic
@@ -112,7 +133,14 @@ def visit(browser, url, record):
             if kind == "Document":
                 if not docs and addr != url:
                     return False
-                if docs and not same_restart and (not ev.get("redirectedRequestId") or docs >= 4):
+                # A meta refresh or script can canonicalize the document after
+                # a successful response without a server-side redirect.
+                client_move = settled and addr != last_document and not restart
+                if (
+                    docs
+                    and not same_restart
+                    and (docs >= 4 or not (ev.get("redirectedRequestId") or client_move))
+                ):
                     return False
                 if docs and not same_restart:
                     record["redirects"] += 1
@@ -124,16 +152,17 @@ def visit(browser, url, record):
                     return False
                 if ev.get("redirectedRequestId"):
                     return False
-                if re.search(
-                    r"(?i)(?:^|[/&?=._-])(?:signout|logout|login|auth|delete|remove|reset|purchase|cart|checkout|submit|upload|download|track|analytics|beacon|collect|subscribe)(?:[/&?=._-]|$)",
-                    addr,
-                ):
-                    return False
                 if kind in ("XHR", "Fetch") and record["data"] >= 8:
                     return False
                 if kind == "Image" and record.get("images", 0) >= 8:
                     return False
+            host = parsed.netloc.removesuffix(":443").encode("ascii")
+            if host not in hosts and len(hosts) >= 9:
+                return False
+            hosts.add(host)
             if kind == "Document":
+                last_document = addr
+                settled = False
                 if same_restart:
                     record["page_restart"] = True
                 restart = False
@@ -170,11 +199,12 @@ def visit(browser, url, record):
                 pass
 
         def response(res):
-            nonlocal stopped, restart
-            if res.status in (401, 403, 429, 451):
+            nonlocal stopped, restart, settled
+            if res.url.startswith(origin + "/") and res.status in (401, 403, 429, 451):
                 stopped = True
                 record["refusal"] = res.status
             if res.request.resource_type == "document":
+                settled = res.status == 200 and res.url == last_document
                 record["page_http"] = res.status
                 restart = (
                     docs == 1
@@ -305,7 +335,7 @@ def main():
         sync_playwright() as pw,
     ):
         proxy.daemon_threads = True
-        proxy.expected = ("CONNECT " + urlsplit(url).hostname + ":443 HTTP/1.1").encode()
+        proxy.hosts = {urlsplit(url).netloc.encode("ascii")}
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
         browser = pw.chromium.launch(
             chromium_sandbox=True,
@@ -315,7 +345,7 @@ def main():
             args=["--disable-quic", "--disable-background-networking"],
         )
         try:
-            rec["stop"] = visit(browser, url, rec)
+            rec["stop"] = visit(browser, url, rec, proxy.hosts)
         except Exception as exc:
             msg = re.search(r"net::(ERR_[A-Z_]+)", str(exc))
             rec.setdefault("stop", msg[1] if msg else type(exc).__name__)

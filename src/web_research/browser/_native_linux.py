@@ -1,7 +1,8 @@
-"""Linux supervisor for a single Chromium origin. No HTTP body handling."""
+"""Linux supervisor for bounded public HTTPS connections. No HTTP body handling."""
 
 import json
 import os
+import re
 import select
 import socket
 import subprocess
@@ -19,21 +20,63 @@ from web_research.readers.transport import _resolve, validate_url  # noqa: E402
 
 
 class Gate:
-    """Forward opaque Chromium TLS only to one prevalidated public IP on port 443."""
+    """Pin one public endpoint per host for this visit, across all connections."""
 
-    def __init__(self, endpoint):
-        self.endpoint = endpoint
+    def __init__(self, host, endpoint):
+        self.endpoints = {host: endpoint}
+        self.pending = {}
+        self.host_lock = threading.Lock()
         self.lock = threading.Lock()
         self.total = 0
         self.n = 0
         self.limit = False
         self.done = threading.Event()
 
+    def resolve(self, host):
+        # Treat even the sandbox's routing prefix as untrusted input.
+        if not re.fullmatch(r"[a-z0-9.-]{1,253}|\[[0-9a-f:]+\]", host):
+            raise ValueError
+        name = urlsplit(validate_url("https://" + host + "/")).hostname
+        with self.host_lock:
+            if name in self.endpoints:
+                return self.endpoints[name]
+            if name not in self.pending:
+                if len(self.pending) >= 8:
+                    raise ValueError
+                self.pending[name] = threading.Lock()
+            guard = self.pending[name]
+        with guard:
+            with self.host_lock:
+                if name in self.endpoints:
+                    return self.endpoints[name]
+            endpoint = _resolve(name, 4)
+            with self.host_lock:
+                self.endpoints[name] = endpoint
+            return endpoint
+
     def relay(self, client):
-        with client, socket.socket(self.endpoint[0], socket.SOCK_STREAM) as remote:
+        with client:
+            try:
+                client.settimeout(6)
+                size = client.recv(1)
+                if not size or not size[0]:
+                    return
+                host = bytearray()
+                while len(host) < size[0]:
+                    part = client.recv(size[0] - len(host))
+                    if not part:
+                        return
+                    host.extend(part)
+                endpoint = self.resolve(host.decode("ascii"))
+                self.forward(client, endpoint)
+            except (OSError, ValueError):
+                return
+
+    def forward(self, client, endpoint):
+        with socket.socket(endpoint[0], socket.SOCK_STREAM) as remote:
             try:
                 remote.settimeout(6)
-                remote.connect((self.endpoint[1], 443))
+                remote.connect((endpoint[1], 443))
                 client.settimeout(6)
                 while not self.done.is_set():
                     for src in select.select([remote, client], [], [], 0.4)[0]:
@@ -97,7 +140,7 @@ def run(url):
     parts = urlsplit(url)
     if parts.fragment or parts.port or not parts.hostname.isascii():
         raise ValueError("invalid target")
-    gate = Gate(_resolve(parts.hostname, 6))
+    gate = Gate(parts.hostname, _resolve(parts.hostname, 6))
     with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as sock:
         path = Path(tmp) / "bridge"
         sock.bind(str(path))

@@ -1,4 +1,4 @@
-"""Networked P2. One anonymous same-origin browser navigation per invocation."""
+"""Networked P2. Anonymous same-origin navigation with bounded public HTTPS dependencies."""
 
 import json
 import re
