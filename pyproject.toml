@@ -18,17 +18,28 @@ web-research = "web_research.cli:main"
 dev = ["pytest>=8", "build>=1.2", "ruff>=0.11"]
 browser = ["playwright>=1.48,<2"]
 
+[dependency-groups]
+dev = ["web-research[dev]", "setuptools>=77", "coverage>=7.6"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
-testpaths = ["tests"]
+testpaths = ["tests", "plugins/dsh/test"]
 addopts = "--strict-markers"
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.coverage.run]
+source = ["src/web_research", "plugins/dsh"]
+omit = ["plugins/dsh/test/*", "*/node_modules/*", "*/lib/*"]
+relative_files = true
+
+[tool.coverage.report]
+skip_covered = true
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I"]

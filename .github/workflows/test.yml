@@ -1,10 +1,15 @@
 name: Offline checks
 on: [push, pull_request]
+env:
+  UV_VERSION: '0.14.0'
+  UV_PYTHON_DOWNLOADS: never
 permissions:
   contents: read
 jobs:
   tests:
     runs-on: ${{ matrix.os }}
+    env:
+      UV_PYTHON: ${{ matrix.python }}
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -16,10 +21,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest -q
-      - run: python -m build
-      - run: python tests/smoke_wheel.py dist
+      - run: python -m pip install uv==${{ env.UV_VERSION }}
+      - run: uv sync --locked
+      - run: uv run --locked ruff check src tests plugins/dsh/worker.py plugins/dsh/test
+      - run: uv run --locked ruff format --check src tests plugins/dsh/worker.py plugins/dsh/test
+      - run: uv run --locked coverage run -m pytest -q -rs
+      - run: uv run --locked coverage report
+      - run: uv run --locked python -m build --no-isolation
+      - run: uv run --locked python tests/smoke_wheel.py dist
   dsh:
     runs-on: ubuntu-latest
     steps:
@@ -32,11 +41,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
-      - run: python -m pip install ".[dev]"
-      - run: python -m pytest -q plugins/dsh/test
+      - run: python -m pip install uv==${{ env.UV_VERSION }}
+      - run: uv sync --locked --python 3.11 --no-dev
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: plugins/dsh
-      - run: WEBRESEARCH_PYTHON="$(command -v python)" npm test
+      - run: WEBRESEARCH_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" npm test
         working-directory: plugins/dsh
       - run: npm pack --dry-run
         working-directory: plugins/dsh
