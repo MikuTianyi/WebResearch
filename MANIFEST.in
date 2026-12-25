@@ -1,3 +1,4 @@
 global-exclude *.md
 include README.md
+include scripts/setup-p2.sh scripts/setup-p2.ps1 scripts/check-p2.py scripts/p2-requirements.txt
 include tests/conftest.py tests/smoke_wheel.py tests/smoke_browser.py tests/smoke_isolation.py tests/smoke_panels.py
