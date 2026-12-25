@@ -2,10 +2,24 @@
 
 **DSH 插件 0.1.6 · 实验性** · [综合测试报告](docs/evaluation.md) · [架构说明](docs/architecture.md) · [MIT](LICENSE)
 
-WebResearch 帮助 AI 读出已找到的公开 HTTPS 网页。原生 `web_fetch` 遇到超时、正文截断或只返回加载提示时，插件会尝试从同一网址补读静态正文，必要时再用 Chromium 渲染动态内容。
+**WebResearch 用于补回常规抓取未能取得的网页正文。** 例如，AI 已经找到了正确的文档链接，但打开后只读到标题，或者表格里缺少浏览器加载后才出现的数据。插件会对同一个公开 HTTPS 网址再尝试静态读取，必要时用 Chromium 渲染页面。
+
+在 DSH 中，插件只介入 `web_fetch`。它不会改写搜索词、改变 `web_search` 的结果或调整排名。项目评估的是同一网址能否读到原先缺失的信息，不衡量搜索质量或最终回答的准确率。
 
 - **在 DeepSeek Harness（DSH）中**，继续使用原有的 `web_search` 和 `web_fetch`。插件接入读取环节，无需改变提示词。参见[接入 DSH](#接入-dsh)。
 - **在命令行或 Python 中**，可以读取格式化正文，按关键词提取摘录，或从本地快照回查原文。参见[快速开始](#快速开始)和[独立使用](#独立使用)。
+
+## 支持平台
+
+当前支持 **Windows 和 Ubuntu**。macOS 暂不在支持范围内。
+
+| 平台 | 静态读取（P1） | 浏览器补读（P2） |
+| --- | --- | --- |
+| Windows | 支持 | 通过 WSL2 调用名为 `Ubuntu` 的发行版 |
+| Ubuntu | 支持 | 在本机 Linux 隔离环境中运行 |
+| macOS | 未验证 | 暂不支持 |
+
+运行 P2 需要另行配置 Linux 用户级 systemd、Bubblewrap 和 Chromium 等组件，无需 Docker。仅运行 `uv sync` 即可使用 P1 和离线演示。其他 Linux 发行版未纳入持续集成验证。
 
 ## 能补回多少内容？
 
@@ -52,15 +66,28 @@ uv run --locked web-research recall --run runs/release --snapshot s1 --block b1
 
 ## 接入 DSH
 
-当前插件适配 **DSH 0.3.0-rc.4**，需要 Node.js `^24.22.3 || >=26.13.1`。完成依赖同步后，在仓库根目录打开 PowerShell。
+当前插件适配 **DSH 0.3.0-rc.4**，需要 Node.js `^24.22.3 || >=26.13.1`。完成依赖同步后，在仓库根目录设置 Python 路径。
+
+Windows（PowerShell）
 
 ```powershell
 $env:WEBRESEARCH_PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path
-Set-Location plugins/dsh
+```
+
+Ubuntu（Bash）
+
+```bash
+export WEBRESEARCH_PYTHON="$PWD/.venv/bin/python"
+```
+
+在同一终端中构建并检查插件。
+
+```sh
+cd plugins/dsh
 npm ci --ignore-scripts --no-audit --no-fund
 npm test
 npm pack
-Set-Location ../..
+cd ../..
 ```
 
 1. 从同一终端启动 DSH，让它继承 `WEBRESEARCH_PYTHON`。若使用其他启动器，请在启动器中设置相同的 Python 绝对路径。
@@ -69,14 +96,14 @@ Set-Location ../..
 
 ### 切换补读策略
 
-在启动 DSH 的 PowerShell 窗口中任选一条命令，再从该窗口启动或重启 DSH。切换无需重装插件。未设置或填写其他值时使用标准策略。
+在启动 DSH 的 PowerShell 窗口中任选一条命令，再从该窗口启动或重启 DSH。Ubuntu 的 Bash 可用 `export WEBRESEARCH_FETCH_MODE=quality` 或 `export WEBRESEARCH_FETCH_MODE=standard`。切换无需重装插件。未设置或填写其他值时使用标准策略。
 
 ```powershell
 $env:WEBRESEARCH_FETCH_MODE = "standard"  # 日常阅读，减少额外请求
 $env:WEBRESEARCH_FETCH_MODE = "quality"   # 额外检查短正文、动态表格和应用页面
 ```
 
-两种策略都先调用原生 Fetch。高质量策略对可疑页面会比较原生正文、P1 和 P2，即使 P1 已有改善也可能继续尝试浏览器。它可能增加耗时和流量，无法保证保留全部信息。
+两种策略都先调用原生 Fetch。“高质量”指更积极地检查正文是否完整。插件会对可疑页面比较原生正文、P1 和 P2，即使 P1 已有改善也可能继续尝试浏览器。这可能增加耗时和流量，无法保证保留全部信息。
 
 补读策略与浏览器权限分别配置。`WEBRESEARCH_FETCH_MODE` 决定插件何时补读、如何选正文，`WEBRESEARCH_P2_MODE` 决定浏览器的网络与资源策略。开启高质量策略会沿用现有浏览器配置。仅在可信公开网页上使用下文的 `compat` 模式。
 
@@ -123,7 +150,6 @@ uv run --locked web-research fetch $url --reader p2 --p2-mode compat --out runs/
 ## 运行边界
 
 - P1 检查 robots.txt。P2 使用匿名会话，标准模式的主页面限同源导航。公开 HTTPS 脚本、样式、字体和数据请求可来自其他主机，这些主机能看到请求和出口 IP。遇到登录要求、明确访问限制或限流时停止。资源预算和访问限制可能导致正文不完整。
-- Windows 上的 P2 需要 WSL2、Ubuntu 和独立配置的 Chromium 隔离环境，无需 Docker。仅运行 `uv sync` 可使用静态读取，无法启用完整的浏览器补读。
 - 网页内容来自外部，可能包含不可信指令。接入程序应检查退出码和 `result.json` 中的状态。运行归档可能包含网页原文，请勿公开上传。
 
 ## 开发与验证
