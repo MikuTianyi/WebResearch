@@ -50,22 +50,38 @@ if os.name == "nt":
         finally:
             _kernel.LocalFree(descriptor)
 
-    def _private(path):
-        owner_and_dacl = 0x1 | 0x4
-        descriptor = ct.create_string_buffer(4096)
-        if not _adv.GetFileSecurityW(
-            str(path), owner_and_dacl, descriptor, len(descriptor), ct.byref(DWORD())
-        ):
-            return False
+    _OWNER_AND_DACL = 0x1 | 0x4
+
+    def _canonical_policy(descriptor):
+        # Windows may spell a numeric SID as an alias (e.g. LA). Serialize
+        # both descriptors with the same API before comparing owner and ACEs.
         sddl = ct.c_wchar_p()
         if not _adv.ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor, 1, owner_and_dacl, ct.byref(sddl), None
+            descriptor, 1, _OWNER_AND_DACL, ct.byref(sddl), None
+        ):
+            raise ct.WinError(ct.get_last_error())
+        try:
+            # AI records prior auto-inheritance processing. Keep protection
+            # (P), all ACE flags, trustees and access masks exact.
+            return sddl.value.replace("D:PAI(", "D:P(")
+        finally:
+            _kernel.LocalFree(sddl)
+
+    def _private(path):
+        descriptor = ct.create_string_buffer(4096)
+        if not _adv.GetFileSecurityW(
+            str(path), _OWNER_AND_DACL, descriptor, len(descriptor), ct.byref(DWORD())
+        ):
+            return False
+        expected = LPVOID()
+        if not _adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            _private_sddl(), 1, ct.byref(expected), None
         ):
             return False
         try:
-            return sddl.value == _private_sddl()
+            return _canonical_policy(descriptor) == _canonical_policy(expected)
         finally:
-            _kernel.LocalFree(sddl)
+            _kernel.LocalFree(expected)
 
     def _check_drive(path):
         # No UNC, device namespace, mapped network drives or alternate data streams.

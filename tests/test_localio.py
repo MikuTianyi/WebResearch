@@ -109,3 +109,37 @@ def test_windows_private_and_special(tmp_path, monkeypatch):
     for name in ("CON", "aux.txt", "LPT1", "COM2.txt", "file.txt:secret"):
         with pytest.raises(ResearchError):
             read_local(tmp_path / name)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows security descriptors")
+def test_archive_policy_accepts_equivalent_sids_but_not_broader_access(tmp_path, monkeypatch):
+    import ctypes as ct
+
+    from web_research import localio
+
+    monkeypatch.setattr(localio, "_user_sid", lambda: "S-1-5-18")
+
+    def read_policy(path, flags, buf, capacity, required):
+        value = ct.c_void_p()
+        size = ct.c_uint32()
+        assert localio._adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            policy, 1, ct.byref(value), ct.byref(size)
+        )
+        try:
+            assert size.value <= capacity
+            ct.memmove(buf, value, size.value)
+            return True
+        finally:
+            localio._kernel.LocalFree(value)
+
+    monkeypatch.setattr(localio._adv, "GetFileSecurityW", read_policy)
+    for policy in ("O:SYD:P(A;OICI;FA;;;SY)", "O:SYD:PAI(A;OICI;FA;;;SY)"):
+        verify_owner(tmp_path)
+    for policy in (
+        "O:BAD:P(A;OICI;FA;;;SY)",
+        "O:SYD:(A;OICI;FA;;;SY)",
+        "O:SYD:P(A;OICI;FA;;;SY)(A;;FR;;;WD)",
+        "O:SYD:P(A;OICI;FA;;;WD)",
+    ):
+        with pytest.raises(ResearchError, match="access_denied"):
+            verify_owner(tmp_path)
